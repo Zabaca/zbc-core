@@ -24,7 +24,9 @@
 // is `CfOptions.hints`. `c9s/src/cf.ts` is a fifth copy and stays: it lives in
 // a separate package and cannot import a template.
 
+import { z } from 'zod'
 import { resolveOutput } from '../../src/context'
+import type { ApplyContext } from '../../src/types'
 
 export const API = 'https://api.cloudflare.com/client/v4'
 
@@ -289,4 +291,58 @@ export function resolveRef(
   field: string,
 ): string {
   return resolveOutput(ref, imports, field)
+}
+
+/**
+ * Where a Cloudflare module's API token comes from, when it is not
+ * `CLOUDFLARE_API_TOKEN` in this environment's secrets.yaml.
+ *
+ * `{ from, output }` is an imported instance's output: a `cloudflare-token`
+ * mints a token scoped to one job and nothing keeps a copy at rest. `{ secret }`
+ * is another key of secrets.yaml: an environment that reaches two accounts
+ * holds two tokens, and one name cannot be both.
+ *
+ * Three consumers kept forks of `r2` and `cloudflare-email` for this field
+ * alone: their environment holds a root token that can only mint, so a module
+ * that reads `CLOUDFLARE_API_TOKEN` and nothing else has no token to read.
+ */
+export const apiTokenSchema = z.union([
+  z.object({ from: z.string(), output: z.string() }),
+  z.object({ secret: z.string() }),
+])
+export type ApiTokenSource = z.infer<typeof apiTokenSchema>
+
+/**
+ * The token a module's calls use. One function so a module's apply, destroy
+ * and readiness probe cannot disagree about it.
+ */
+export function apiTokenFor(
+  source: ApiTokenSource | undefined,
+  ctx: Pick<ApplyContext, 'secret' | 'output'>,
+): string {
+  if (!source) return ctx.secret('CLOUDFLARE_API_TOKEN')
+  return 'secret' in source
+    ? ctx.secret(source.secret, { field: 'apiToken' })
+    : ctx.output(source, 'apiToken')
+}
+
+/**
+ * The 10000 hint for a module, naming the token that was actually refused.
+ *
+ * A hint that says `CLOUDFLARE_API_TOKEN` about a token an import supplied
+ * sends the reader to edit a token the call never used. `needs` is the module's
+ * own part, written to follow "is likely missing".
+ */
+export function tokenScopeHint(source: ApiTokenSource | undefined, needs: string): string {
+  const refused = 'rejected the token (10000 Authentication error). '
+  const edit =
+    'Edit the token at https://dash.cloudflare.com/profile/api-tokens and re-run zbc apply.'
+  if (!source) return `${refused}CLOUDFLARE_API_TOKEN is likely missing ${needs}. ${edit}`
+  if ('secret' in source) {
+    return `${refused}${source.secret} (this instance's apiToken) is likely missing ${needs}. ${edit}`
+  }
+  return (
+    `${refused}The token this instance takes from \`${source.from}\` (its \`${source.output}\` output) ` +
+    `is likely missing ${needs}. Grant it where that instance mints the token, and re-run zbc apply.`
+  )
 }

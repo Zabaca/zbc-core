@@ -1,6 +1,13 @@
 import { z } from 'zod'
 import { defineModule } from '../../src/define-module'
-import { cf, type CfOptions } from '../cloudflare-api'
+import {
+  type ApiTokenSource,
+  apiTokenFor,
+  apiTokenSchema,
+  cf,
+  type CfOptions,
+  tokenScopeHint,
+} from '../cloudflare-api'
 
 /**
  * r2 — provisions a Cloudflare R2 bucket via the REST API (turso-style:
@@ -12,6 +19,9 @@ import { cf, type CfOptions } from '../cloudflare-api'
  * as a `{ binding, from, output }` reference into this instance's outputs.
  *
  * Token scope: CLOUDFLARE_API_TOKEN needs Account → Workers R2 Storage: Edit.
+ * Or set `apiToken` to take the token from an imported instance's output
+ * (`{ from, output }`, e.g. a `cloudflare-token`'s `tokenValue`) or from another
+ * key of secrets.yaml (`{ secret }`).
  */
 
 /**
@@ -19,20 +29,17 @@ import { cf, type CfOptions } from '../cloudflare-api'
  * per-module part of a Cloudflare failure. Everything else about the envelope
  * (the base URL, the error shapes, the typed throw) is `../cloudflare-api`'s.
  */
-const OPTS: CfOptions = {
-  hints: {
-    10000:
-      `rejected the token (10000 Authentication error). ` +
-      `CLOUDFLARE_API_TOKEN is likely missing the Account → Workers R2 Storage: Edit scope. ` +
-      `Edit the token at https://dash.cloudflare.com/profile/api-tokens and re-run zbc apply.`,
-  },
-}
+const optsFor = (source: ApiTokenSource | undefined): CfOptions => ({
+  hints: { 10000: tokenScopeHint(source, 'the Account → Workers R2 Storage: Edit scope') },
+})
 
 export const r2Module = defineModule({
   name: 'r2',
   configSchema: z.object({
     /** Cloudflare account id (not a secret — it's in the dashboard URL). */
     accountId: z.string(),
+    /** Where the token comes from when it is not CLOUDFLARE_API_TOKEN; see `apiTokenSchema`. */
+    apiToken: apiTokenSchema.optional(),
     /** Bucket name — account-scoped, so namespace it per project/env. */
     bucketName: z.string(),
     /**
@@ -45,7 +52,8 @@ export const r2Module = defineModule({
     bucketName: z.string(),
   }),
   async apply(config, ctx) {
-    const apiToken = ctx.secret('CLOUDFLARE_API_TOKEN')
+    const apiToken = apiTokenFor(config.apiToken, ctx)
+    const OPTS = optsFor(config.apiToken)
     const base = `/accounts/${config.accountId}/r2/buckets`
 
     const listing = await cf<{ buckets: Array<{ name: string }> }>(
@@ -87,7 +95,8 @@ export const r2Module = defineModule({
    * there would strand every instance behind it.
    */
   async destroy(config, ctx) {
-    const apiToken = ctx.secret('CLOUDFLARE_API_TOKEN')
+    const apiToken = apiTokenFor(config.apiToken, ctx)
+    const OPTS = optsFor(config.apiToken)
     try {
       await cf(
         apiToken,

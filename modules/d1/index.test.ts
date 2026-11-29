@@ -349,6 +349,38 @@ describe('apiToken from an imported instance', () => {
     expect(c.secretsRead).not.toContain('CLOUDFLARE_API_TOKEN')
   })
 
+  test('a named secret is read in place of CLOUDFLARE_API_TOKEN', async () => {
+    installFetchStub({ databases: [['proj-prod', 'uuid-1']] })
+    const tokens = recordTokens()
+    await d1Module.apply(
+      config({ apiToken: { secret: 'CLIENT_D1_TOKEN' } }),
+      createTestContext({ secrets: { CLIENT_D1_TOKEN: 'client-tok' } }),
+    )
+    expect(new Set(tokens)).toEqual(new Set(['Bearer client-tok']))
+  })
+
+  test('a rejected imported token is named by where it came from, not as CLOUDFLARE_API_TOKEN', async () => {
+    installFetchStub({
+      override: () => [
+        {
+          success: false,
+          result: null,
+          errors: [{ code: 10000, message: 'Authentication error' }],
+        },
+        403,
+      ],
+    })
+    let error: Error | undefined
+    try {
+      await d1Module.apply(config(fromImport), minted())
+    } catch (e) {
+      error = e as Error
+    }
+    expect(error?.message).toContain('deploy-token')
+    expect(error?.message).toContain('D1: Edit')
+    expect(error?.message).not.toContain('CLOUDFLARE_API_TOKEN')
+  })
+
   test('omitted apiToken keeps the secrets.yaml fallback', async () => {
     installFetchStub({ databases: [['proj-prod', 'uuid-1']] })
     const tokens = recordTokens()

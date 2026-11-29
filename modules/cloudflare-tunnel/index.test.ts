@@ -513,3 +513,26 @@ describe('destroy', () => {
     expect(world.records).toHaveLength(1)
   })
 })
+
+describe('apiToken from a named secret', () => {
+  test('a token held in secrets.yaml is accepted in place of an imported one', async () => {
+    const world = emptyWorld()
+    installFetch(world)
+    const tokens: string[] = []
+    const stub = globalThis.fetch
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      tokens.push(new Headers(init?.headers).get('authorization') ?? '')
+      return stub(input, init)
+    }) as typeof fetch
+
+    const out = await cloudflareTunnelModule.apply(
+      cloudflareTunnelModule.configSchema.parse(
+        instanceConfig({ apiToken: { secret: 'TUNNEL_API_TOKEN' } }),
+      ) as never,
+      { secrets: { TUNNEL_API_TOKEN: 'held-tok' }, imports: {} } as never,
+    )
+
+    expect(out.tunnelId).toBe(TUNNEL_ID)
+    expect(new Set(tokens)).toEqual(new Set(['Bearer held-tok']))
+  })
+})

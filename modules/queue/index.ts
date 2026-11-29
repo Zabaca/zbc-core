@@ -1,6 +1,14 @@
 import { z } from 'zod'
 import { defineModule } from '../../src/define-module'
-import { type CfOptions, cf, cfRaw } from '../cloudflare-api'
+import {
+  type ApiTokenSource,
+  apiTokenFor,
+  apiTokenSchema,
+  type CfOptions,
+  cf,
+  cfRaw,
+  tokenScopeHint,
+} from '../cloudflare-api'
 
 /**
  * queue: a Cloudflare Queue and the Email Sending event subscriptions that fill
@@ -36,20 +44,15 @@ import { type CfOptions, cf, cfRaw } from '../cloudflare-api'
  * source reads back as a different domain or zone is a hard error rather than
  * an overwrite.
  *
- * Token scope: CLOUDFLARE_API_TOKEN needs Account → Queues: Edit. Creating an
+ * Token scope: CLOUDFLARE_API_TOKEN (or the token `apiToken` names) needs Account → Queues: Edit. Creating an
  * event subscription may ask for more on some accounts; the refusal names the
  * call that was refused.
  */
 
 /** Named per-code guidance for this module's calls; see `../cloudflare-api`. */
-const OPTS: CfOptions = {
-  hints: {
-    10000:
-      `rejected the token (10000 Authentication error). ` +
-      `CLOUDFLARE_API_TOKEN is likely missing the Account → Queues: Edit scope. ` +
-      `Edit the token at https://dash.cloudflare.com/profile/api-tokens and re-run zbc apply.`,
-  },
-}
+const optsFor = (source: ApiTokenSource | undefined): CfOptions => ({
+  hints: { 10000: tokenScopeHint(source, 'the Account → Queues: Edit scope') },
+})
 
 export const subscriptionSchema = z.object({
   /** The subscription's name, unique on the queue: this is how an apply finds the one it made. */
@@ -160,7 +163,7 @@ interface QueueRow {
  * page. Bounded, so a provider that never says "last page" fails rather than
  * hangs.
  */
-async function listAll<T>(token: string, path: string): Promise<T[]> {
+async function listAll<T>(token: string, path: string, OPTS: CfOptions): Promise<T[]> {
   const all: T[] = []
   const sep = path.includes('?') ? '&' : '?'
   for (let page = 1; page <= 100; page++) {
@@ -182,8 +185,9 @@ async function findQueue(
   token: string,
   accountId: string,
   queueName: string,
+  opts: CfOptions,
 ): Promise<QueueRow | undefined> {
-  const queues = await listAll<QueueRow>(token, `/accounts/${accountId}/queues`)
+  const queues = await listAll<QueueRow>(token, `/accounts/${accountId}/queues`, opts)
   return queues.find((q) => q.queue_name === queueName)
 }
 
@@ -191,10 +195,12 @@ function listSubscriptions(
   token: string,
   accountId: string,
   queueId: string,
+  opts: CfOptions,
 ): Promise<ListedSubscription[]> {
   return listAll<ListedSubscription>(
     token,
     `/accounts/${accountId}/event_subscriptions/subscriptions?queue_id=${encodeURIComponent(queueId)}`,
+    opts,
   )
 }
 
@@ -203,6 +209,8 @@ export const queueModule = defineModule({
   configSchema: z.object({
     /** Cloudflare account id (not a secret: it is in the dashboard URL). */
     accountId: z.string(),
+    /** Where the token comes from when it is not CLOUDFLARE_API_TOKEN; see `apiTokenSchema`. */
+    apiToken: apiTokenSchema.optional(),
     /** Queue name: account-scoped, and what the consuming Worker's wrangler config names. */
     queueName: z.string(),
     /** Email Sending event subscriptions that fill the queue, one per sending domain. */
@@ -215,10 +223,11 @@ export const queueModule = defineModule({
     subscriptionIds: z.record(z.string()),
   }),
   async apply(config, ctx) {
-    const token = ctx.secret('CLOUDFLARE_API_TOKEN')
+    const token = apiTokenFor(config.apiToken, ctx)
+    const OPTS = optsFor(config.apiToken)
     const base = `/accounts/${config.accountId}`
 
-    let queue = await findQueue(token, config.accountId, config.queueName)
+    let queue = await findQueue(token, config.accountId, config.queueName, OPTS)
     if (queue) {
       console.log(`  Queue "${config.queueName}" already exists`)
     } else {
@@ -234,7 +243,7 @@ export const queueModule = defineModule({
 
     const existing =
       config.subscriptions.length > 0
-        ? await listSubscriptions(token, config.accountId, queue.queue_id)
+        ? await listSubscriptions(token, config.accountId, queue.queue_id, OPTS)
         : []
     const subscriptionIds: Record<string, string> = {}
     for (const wanted of config.subscriptions) {
@@ -286,15 +295,16 @@ export const queueModule = defineModule({
    * down, so a destroy that reported it as done would be the lie.
    */
   async destroy(config, ctx) {
-    const token = ctx.secret('CLOUDFLARE_API_TOKEN')
-    const queue = await findQueue(token, config.accountId, config.queueName)
+    const token = apiTokenFor(config.apiToken, ctx)
+    const OPTS = optsFor(config.apiToken)
+    const queue = await findQueue(token, config.accountId, config.queueName, OPTS)
     if (!queue) {
       console.log(`  Queue "${config.queueName}" is already gone`)
       return
     }
     const existing =
       config.subscriptions.length > 0
-        ? await listSubscriptions(token, config.accountId, queue.queue_id)
+        ? await listSubscriptions(token, config.accountId, queue.queue_id, OPTS)
         : []
     for (const wanted of config.subscriptions) {
       const found = findMine(existing, wanted.name, queue.queue_id)

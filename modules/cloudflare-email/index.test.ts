@@ -157,3 +157,76 @@ describe('a failure Cloudflare reported', () => {
     expect(err.message).not.toContain('Email Routing Rules')
   })
 })
+
+describe('apiToken and zoneId from somewhere other than this file', () => {
+  /** A Cloudflare that refuses everything, and remembers what it was asked and by whom. */
+  function refuseAll(): Array<{ path: string; token: string }> {
+    const seen: Array<{ path: string; token: string }> = []
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      seen.push({
+        path: new URL(typeof input === 'string' ? input : input.toString()).pathname,
+        token: new Headers(init?.headers).get('authorization') ?? '',
+      })
+      return new Response(
+        JSON.stringify({
+          success: false,
+          result: null,
+          errors: [{ code: 10000, message: 'Authentication error' }],
+        }),
+        { status: 403 },
+      )
+    }) as typeof fetch
+    return seen
+  }
+  const run = (over: Record<string, unknown>, ctx: Record<string, unknown>) =>
+    cloudflareEmailModule
+      .apply(cloudflareEmailModule.configSchema.parse({ ...CONFIG, ...over }), {
+        secrets: { CLOUDFLARE_API_TOKEN: 'tok' },
+        imports: {},
+        projectRoot: '/tmp',
+        ...ctx,
+      } as never)
+      .then(
+        () => undefined,
+        (e: Error) => e,
+      )
+  const imports = {
+    'mail-token': { tokenValue: 'minted-tok' },
+    zone: { zoneId: 'zone-from-import' },
+  }
+
+  test('an imported token is the one sent, and a refusal names where it came from', async () => {
+    const seen = refuseAll()
+    const error = await run({ apiToken: { from: 'mail-token', output: 'tokenValue' } }, { imports })
+    expect(seen[0]?.token).toBe('Bearer minted-tok')
+    expect(error?.message).toContain('mail-token')
+    expect(error?.message).toContain('Email Sending: Edit')
+    expect(error?.message).not.toContain('CLOUDFLARE_API_TOKEN')
+  })
+
+  test('a named secret is read in place of CLOUDFLARE_API_TOKEN', async () => {
+    const seen = refuseAll()
+    await run({ apiToken: { secret: 'CLIENT_TOKEN' } }, { secrets: { CLIENT_TOKEN: 'client-tok' } })
+    expect(seen[0]?.token).toBe('Bearer client-tok')
+  })
+
+  test('with neither, CLOUDFLARE_API_TOKEN is still the token and still the name in the hint', async () => {
+    const seen = refuseAll()
+    const error = await run({}, {})
+    expect(seen[0]?.token).toBe('Bearer tok')
+    expect(error?.message).toContain('CLOUDFLARE_API_TOKEN')
+  })
+
+  test('a zoneId reference is resolved from the imported zone', async () => {
+    const seen = refuseAll()
+    await run({ zoneId: { from: 'zone', output: 'zoneId' } }, { imports })
+    expect(seen[0]?.path).toContain('/zones/zone-from-import/')
+  })
+
+  test('a zoneId naming an instance that is not imported fails before any call', async () => {
+    const seen = refuseAll()
+    const error = await run({ zoneId: { from: 'ghost', output: 'zoneId' } }, {})
+    expect(error?.message).toContain('ghost')
+    expect(seen).toHaveLength(0)
+  })
+})

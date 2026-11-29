@@ -396,3 +396,58 @@ describe('planSubscription, the pure half', () => {
     expect(plan.action).toBe('conflict')
   })
 })
+
+describe('apiToken', () => {
+  function recordTokens(): string[] {
+    const tokens: string[] = []
+    const stub = globalThis.fetch
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      tokens.push(new Headers(init?.headers).get('authorization') ?? '')
+      return stub(input, init)
+    }) as typeof fetch
+    return tokens
+  }
+  const minted = { ...CTX, imports: { 'queue-token': { tokenValue: 'minted-tok' } } }
+  const fromImport = { apiToken: { from: 'queue-token', output: 'tokenValue' }, subscriptions: [] }
+
+  test('an imported token is the one apply and destroy use', async () => {
+    installFetch(world())
+    const tokens = recordTokens()
+    await queueModule.apply(config(fromImport), minted)
+    await queueModule.destroy!(config(fromImport), minted)
+    expect(tokens.length).toBeGreaterThan(0)
+    expect(new Set(tokens)).toEqual(new Set(['Bearer minted-tok']))
+  })
+
+  test('a named secret is read in place of CLOUDFLARE_API_TOKEN', async () => {
+    installFetch(world())
+    const tokens = recordTokens()
+    await queueModule.apply(config({ apiToken: { secret: 'CLIENT_TOKEN' }, subscriptions: [] }), {
+      ...CTX,
+      secrets: { CLIENT_TOKEN: 'client-tok' },
+    })
+    expect(new Set(tokens)).toEqual(new Set(['Bearer client-tok']))
+  })
+
+  test('a rejected imported token is named by where it came from', async () => {
+    installFetch(
+      world({
+        override: () => [
+          {
+            success: false,
+            result: null,
+            errors: [{ code: 10000, message: 'Authentication error' }],
+          },
+          403,
+        ],
+      }),
+    )
+    const error = await queueModule.apply(config(fromImport), minted).then(
+      () => undefined,
+      (e: Error) => e,
+    )
+    expect(error?.message).toContain('queue-token')
+    expect(error?.message).toContain('Queues: Edit')
+    expect(error?.message).not.toContain('CLOUDFLARE_API_TOKEN')
+  })
+})

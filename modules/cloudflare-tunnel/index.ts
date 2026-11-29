@@ -2,7 +2,7 @@ import * as fs from 'node:fs'
 import * as path from 'node:path'
 import { z } from 'zod'
 import { defineModule } from '../../src/define-module'
-import { cf } from '../cloudflare-api'
+import { apiTokenFor, apiTokenSchema, cf } from '../cloudflare-api'
 
 // cloudflare-tunnel — a remotely-managed Cloudflare Tunnel as repo state: the
 // tunnel itself, its ingress rules, the DNS records that point at it, and the
@@ -104,11 +104,11 @@ const configSchema = z.object({
   tunnelName: z.string().min(1),
   /**
    * Where the API credential comes from: `{ from, output }` into an imported
-   * `cloudflare-token` instance's `tokenValue`. Same shape cloudflare-zone and
-   * vendor/zbc/modules/cloudflare use. Needs "Cloudflare Tunnel Write" for the
-   * tunnel, plus "Zone Read" and "DNS Write" for the hostname records.
+   * `cloudflare-token` instance's `tokenValue`, or `{ secret }` for a token
+   * held under that key in secrets.yaml. Needs "Cloudflare Tunnel Write" for
+   * the tunnel, plus "Zone Read" and "DNS Write" for the hostname records.
    */
-  apiToken: z.object({ from: z.string(), output: z.string() }),
+  apiToken: apiTokenSchema,
   /** Zone apex every ingress hostname must live under, e.g. `cedarpad.com`. */
   zone: z.string().min(1),
   /** Ordered ingress rules. The catch-all is appended automatically. */
@@ -258,7 +258,7 @@ export const cloudflareTunnelModule = defineModule({
     changed: z.boolean(),
   }),
   async apply(config, ctx) {
-    const token = ctx.output(config.apiToken, 'apiToken')
+    const token = apiTokenFor(config.apiToken, ctx)
     assertHostnamesInZone(config.ingress, config.zone)
 
     // 1. Converge the tunnel by name. `is_deleted=false` matters: Cloudflare
@@ -418,7 +418,7 @@ export const cloudflareTunnelModule = defineModule({
     }
   },
   async destroy(config, ctx) {
-    const token = ctx.output(config.apiToken, 'apiToken')
+    const token = apiTokenFor(config.apiToken, ctx)
     const found = await cf<CfTunnel[]>(
       token,
       'GET',

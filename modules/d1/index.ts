@@ -4,8 +4,16 @@ import * as os from 'node:os'
 import * as path from 'node:path'
 import { z } from 'zod'
 import { defineModule } from '../../src/define-module'
-import type { ApplyContext } from '../../src/types'
-import { CfError, type CfOptions, cf, cfRaw } from '../cloudflare-api'
+import {
+  type ApiTokenSource,
+  apiTokenFor,
+  apiTokenSchema,
+  CfError,
+  type CfOptions,
+  cf,
+  cfRaw,
+  tokenScopeHint,
+} from '../cloudflare-api'
 
 /**
  * d1 — provisions a Cloudflare D1 database via the REST API (r2-style:
@@ -33,14 +41,9 @@ import { CfError, type CfOptions, cf, cfRaw } from '../cloudflare-api'
  */
 
 /** Named per-code guidance for this module's calls — see `../cloudflare-api`. */
-const OPTS: CfOptions = {
-  hints: {
-    10000:
-      `rejected the token (10000 Authentication error). ` +
-      `CLOUDFLARE_API_TOKEN is likely missing the Account → D1: Edit scope. ` +
-      `Edit the token at https://dash.cloudflare.com/profile/api-tokens and re-run zbc apply.`,
-  },
-}
+const optsFor = (source: ApiTokenSource | undefined): CfOptions => ({
+  hints: { 10000: tokenScopeHint(source, 'the Account → D1: Edit scope') },
+})
 
 interface D1Database {
   uuid: string
@@ -56,7 +59,11 @@ interface D1Database {
  * not show it, and apply creates a second one under a name that is already
  * taken.
  */
-async function listDatabases(token: string, accountId: string): Promise<D1Database[]> {
+async function listDatabases(
+  token: string,
+  accountId: string,
+  OPTS: CfOptions,
+): Promise<D1Database[]> {
   const all: D1Database[] = []
   // Bounded: `total_pages` is the provider's number, and a loop whose only exit
   // is the provider agreeing to stop hangs rather than failing when it does not.
@@ -101,6 +108,7 @@ async function query(
   accountId: string,
   databaseId: string,
   sql: string,
+  OPTS: CfOptions,
 ): Promise<void> {
   const results = await cf<D1StatementResult[] | null>(
     token,
@@ -202,20 +210,6 @@ function applyMigrations(opts: {
   }
 }
 
-/**
- * The credential every call below uses: an imported instance's output when
- * `apiToken` is set, else CLOUDFLARE_API_TOKEN from secrets.yaml. One helper
- * so apply, destroy and the readiness probe can never disagree on it.
- */
-function apiTokenFor(
-  config: { apiToken?: { from: string; output: string } },
-  ctx: ApplyContext,
-): string {
-  return config.apiToken
-    ? ctx.output(config.apiToken, 'apiToken')
-    : ctx.secret('CLOUDFLARE_API_TOKEN')
-}
-
 export const d1Module = defineModule({
   name: 'd1',
   configSchema: z.object({
@@ -226,9 +220,10 @@ export const d1Module = defineModule({
      * this environment's secrets.yaml. Set `{ from, output }` to pull it from
      * an imported instance's outputs instead — e.g. a minted `cloudflare-token`
      * whose permissions include D1 Read and D1 Write — so it never sits at
-     * rest. Mirrors the `cloudflare` module's `apiToken`.
+     * rest. Mirrors the `cloudflare` module's `apiToken`. `{ secret }` reads
+     * another key of secrets.yaml instead.
      */
-    apiToken: z.object({ from: z.string(), output: z.string() }).optional(),
+    apiToken: apiTokenSchema.optional(),
     /** Database name — account-scoped, so namespace it per project/env. */
     databaseName: z.string(),
     /**
@@ -280,7 +275,8 @@ export const d1Module = defineModule({
     databaseId: z.string(),
   }),
   async apply(config, ctx) {
-    const apiToken = apiTokenFor(config, ctx)
+    const apiToken = apiTokenFor(config.apiToken, ctx)
+    const OPTS = optsFor(config.apiToken)
     const { accountId, databaseName } = config
 
     // Checked before anything is called: a typo'd folder must not leave a
@@ -294,7 +290,9 @@ export const d1Module = defineModule({
       )
     }
 
-    const existing = (await listDatabases(apiToken, accountId)).find((d) => d.name === databaseName)
+    const existing = (await listDatabases(apiToken, accountId, OPTS)).find(
+      (d) => d.name === databaseName,
+    )
 
     let databaseId: string
     if (existing) {
@@ -341,7 +339,7 @@ export const d1Module = defineModule({
     }
 
     for (const statement of config.statements) {
-      await query(apiToken, accountId, databaseId, statement)
+      await query(apiToken, accountId, databaseId, statement, OPTS)
     }
     if (config.statements.length > 0) {
       console.log(`  Applied ${config.statements.length} statement(s)`)
@@ -350,7 +348,7 @@ export const d1Module = defineModule({
     for (const { table, column, definition } of config.additiveColumns) {
       const sql = `ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`
       try {
-        await query(apiToken, accountId, databaseId, sql)
+        await query(apiToken, accountId, databaseId, sql, OPTS)
         console.log(`  Added column ${table}.${column}`)
       } catch (err) {
         if (!isDuplicateColumn(err)) throw err
@@ -366,13 +364,16 @@ export const d1Module = defineModule({
    * strand every instance behind it in a `zbc destroy`.
    */
   async destroy(config, ctx) {
-    const apiToken = apiTokenFor(config, ctx)
+    const apiToken = apiTokenFor(config.apiToken, ctx)
+    const OPTS = optsFor(config.apiToken)
     const { accountId, databaseName } = config
     // The lookup is deliberately OUTSIDE the try: the forgiving case is
     // "already gone", and that is the `!existing` branch. A listing that failed
     // — a rejected token, a 5xx — proves nothing about whether the database is
     // there, and reporting it as a skipped delete leaves the resource standing.
-    const existing = (await listDatabases(apiToken, accountId)).find((d) => d.name === databaseName)
+    const existing = (await listDatabases(apiToken, accountId, OPTS)).find(
+      (d) => d.name === databaseName,
+    )
     if (!existing) {
       console.log(`  Database "${databaseName}" is already gone`)
       return
@@ -401,8 +402,9 @@ export const d1Module = defineModule({
   ready: {
     proves: 'the database answers a query',
     async probe(outputs, config, ctx) {
-      const apiToken = apiTokenFor(config, ctx)
-      await query(apiToken, config.accountId, outputs.databaseId, 'SELECT 1')
+      const apiToken = apiTokenFor(config.apiToken, ctx)
+      const OPTS = optsFor(config.apiToken)
+      await query(apiToken, config.accountId, outputs.databaseId, 'SELECT 1', OPTS)
     },
   },
 })

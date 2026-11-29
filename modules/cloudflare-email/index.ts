@@ -1,7 +1,15 @@
 import { z } from 'zod'
 import { defineModule } from '../../src/define-module'
 import type { ApplyContext } from '../../src/types'
-import { CfError, cf, type CfOptions } from '../cloudflare-api'
+import {
+  type ApiTokenSource,
+  apiTokenFor,
+  apiTokenSchema,
+  CfError,
+  cf,
+  type CfOptions,
+  tokenScopeHint,
+} from '../cloudflare-api'
 
 /**
  * cloudflare-email — provisions Cloudflare Email Service (public beta) for a
@@ -34,20 +42,20 @@ import { CfError, cf, type CfOptions } from '../cloudflare-api'
  * exists. Everything else about the envelope (the base URL, the error shapes,
  * the non-JSON guard, the typed throw) is `../cloudflare-api`'s.
  */
-const OPTS: CfOptions = {
+const optsFor = (source: ApiTokenSource | undefined): CfOptions => ({
   hints: {
-    10000:
-      `rejected the token (10000 Authentication error). ` +
-      `CLOUDFLARE_API_TOKEN is likely missing a scope — it needs: ` +
-      `Zone → Email Routing Rules: Edit, Zone → Zone Settings: Edit (the routing ` +
-      `enable/settings/DNS endpoints live under generic Zone Settings), Zone → DNS: Edit, ` +
-      `Account → Email Sending: Edit, Account → Email Routing Addresses: Edit. Edit the token at ` +
-      `https://dash.cloudflare.com/profile/api-tokens and re-run zbc apply.`,
+    10000: tokenScopeHint(
+      source,
+      'a scope — it needs: ' +
+        'Zone → Email Routing Rules: Edit, Zone → Zone Settings: Edit (the routing ' +
+        'enable/settings/DNS endpoints live under generic Zone Settings), Zone → DNS: Edit, ' +
+        'Account → Email Sending: Edit, Account → Email Routing Addresses: Edit',
+    ),
     10105:
       `failed: the account is not entitled to Email Sending (10105). ` +
       `Email Sending requires a Workers Paid plan — upgrade the account, then re-run zbc apply.`,
   },
-}
+})
 
 /**
  * A worker name: either a literal script name, or a `{ from, output }`
@@ -135,6 +143,7 @@ async function ensureDestinationVerified(
   token: string,
   accountId: string,
   email: string,
+  OPTS: CfOptions,
 ): Promise<void> {
   const addresses = await cf<Array<{ email: string; verified?: string | null }>>(
     token,
@@ -211,13 +220,27 @@ export function classifySendingDns(readings: SendingDnsReading[]): SendingDnsVer
   }
 }
 
+/** The zone id: the literal, or the imported instance's output a reference names. */
+function zoneIdFor(
+  zoneId: string | { from: string; output: string },
+  ctx: Pick<ApplyContext, 'output'>,
+): string {
+  return typeof zoneId === 'string' ? zoneId : ctx.output(zoneId, 'zoneId')
+}
+
 export const cloudflareEmailModule = defineModule({
   name: 'cloudflare-email',
   configSchema: z.object({
     /** Cloudflare account id (dashboard URL — not a secret). */
     accountId: z.string(),
-    /** Zone id of the apex zone (e.g. cedarpad.com's zone). */
-    zoneId: z.string(),
+    /** Where the token comes from when it is not CLOUDFLARE_API_TOKEN; see `apiTokenSchema`. */
+    apiToken: apiTokenSchema.optional(),
+    /**
+     * Zone id of the apex zone (e.g. cedarpad.com's zone): the id itself, or
+     * `{ from, output }` into an imported `cloudflare-zone` instance's `zoneId`,
+     * so a zone this environment creates is not pasted back in by hand.
+     */
+    zoneId: z.union([z.string(), z.object({ from: z.string(), output: z.string() })]),
     /** Email domain — the zone apex or a subdomain of it (e.g. mail.cedarpad.com). */
     domain: z.string(),
     /** Onboard the domain for outbound sending (SPF/DKIM/DMARC/bounce-MX). */
@@ -240,9 +263,11 @@ export const cloudflareEmailModule = defineModule({
     domain: z.string(),
   }),
   async apply(config, ctx) {
-    const token = ctx.secret('CLOUDFLARE_API_TOKEN')
+    const token = apiTokenFor(config.apiToken, ctx)
+    const OPTS = optsFor(config.apiToken)
 
-    const { accountId, zoneId, domain } = config
+    const { accountId, domain } = config
+    const zoneId = zoneIdFor(config.zoneId, ctx)
     const dnsStatus: Record<string, string> = {}
     let sendingEnabled = false
     let routingEnabled = false
@@ -378,7 +403,7 @@ export const cloudflareEmailModule = defineModule({
         forwardTargets.add(config.catchAll.destination)
       }
       for (const dest of forwardTargets) {
-        await ensureDestinationVerified(token, accountId, dest)
+        await ensureDestinationVerified(token, accountId, dest, OPTS)
       }
 
       // Upsert literal rules for each address.
@@ -450,8 +475,10 @@ export const cloudflareEmailModule = defineModule({
     }
   },
   async destroy(config, ctx) {
-    const token = ctx.secret('CLOUDFLARE_API_TOKEN')
-    const { zoneId, domain } = config
+    const token = apiTokenFor(config.apiToken, ctx)
+    const OPTS = optsFor(config.apiToken)
+    const { domain } = config
+    const zoneId = zoneIdFor(config.zoneId, ctx)
 
     console.log(`  ⚠ DESTROYING email config for ${domain} — mail for this domain WILL STOP.`)
 

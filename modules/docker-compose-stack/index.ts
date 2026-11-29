@@ -12,7 +12,9 @@ export const dockerComposeStackModule = defineModule({
     dir: z.string(),
     // empty = whole stack. Names are interpolated into the compose command —
     // compose-legal characters only, so a stray space is a config error.
-    services: z.array(z.string().regex(/^[A-Za-z0-9_.-]+$/, 'not a compose service name')).default([]),
+    services: z
+      .array(z.string().regex(/^[A-Za-z0-9_.-]+$/, 'not a compose service name'))
+      .default([]),
   }),
   outputs: z.object({ dir: z.string(), running: z.number() }),
   apply: async (config) => {

@@ -127,3 +127,85 @@ describe('destroy', () => {
     expect(await r2Module.destroy!(config(), CTX)).toBeUndefined()
   })
 })
+
+describe('apiToken', () => {
+  /** Every Authorization header the API saw, wrapped around the usual stub. */
+  function recordTokens(): string[] {
+    const tokens: string[] = []
+    const stub = globalThis.fetch
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      tokens.push(new Headers(init?.headers).get('authorization') ?? '')
+      return stub(input, init)
+    }) as typeof fetch
+    return tokens
+  }
+  const rejected = () =>
+    installFetchStub({
+      override: () => [
+        {
+          success: false,
+          result: null,
+          errors: [{ code: 10000, message: 'Authentication error' }],
+        },
+        403,
+      ],
+    })
+  const minted = { ...CTX, imports: { 'bucket-token': { tokenValue: 'minted-tok' } } }
+  const fromImport = { apiToken: { from: 'bucket-token', output: 'tokenValue' } }
+
+  test('an imported token is the one apply and destroy use', async () => {
+    installFetchStub({ buckets: [] })
+    const tokens = recordTokens()
+    await r2Module.apply(config(fromImport), minted)
+    await r2Module.destroy!(config(fromImport), minted)
+    expect(new Set(tokens)).toEqual(new Set(['Bearer minted-tok']))
+  })
+
+  test('a named secret is read in place of CLOUDFLARE_API_TOKEN', async () => {
+    installFetchStub({ buckets: [] })
+    const tokens = recordTokens()
+    await r2Module.apply(config({ apiToken: { secret: 'CLIENT_R2_TOKEN' } }), {
+      ...CTX,
+      secrets: { CLIENT_R2_TOKEN: 'client-tok' },
+    })
+    expect(new Set(tokens)).toEqual(new Set(['Bearer client-tok']))
+  })
+
+  test('an instance that is not imported fails before any call', async () => {
+    const calls = installFetchStub({ buckets: [] })
+    const error = await r2Module
+      .apply(config({ apiToken: { from: 'ghost', output: 'tokenValue' } }), CTX)
+      .then(
+        () => undefined,
+        (e: Error) => e,
+      )
+    expect(error?.message).toContain('ghost')
+    expect(calls).toHaveLength(0)
+  })
+
+  test('a rejected imported token is named by where it came from, not as CLOUDFLARE_API_TOKEN', async () => {
+    rejected()
+    const error = await r2Module.apply(config(fromImport), minted).then(
+      () => undefined,
+      (e: Error) => e,
+    )
+    expect(error?.message).toContain('bucket-token')
+    expect(error?.message).toContain('Workers R2 Storage: Edit')
+    expect(error?.message).not.toContain('CLOUDFLARE_API_TOKEN')
+  })
+
+  test('a rejected named secret is named by its key', async () => {
+    rejected()
+    const error = await r2Module
+      .apply(config({ apiToken: { secret: 'CLIENT_R2_TOKEN' } }), {
+        ...CTX,
+        secrets: { CLIENT_R2_TOKEN: 'client-tok' },
+      })
+      .then(
+        () => undefined,
+        (e: Error) => e,
+      )
+    expect(error?.message).toContain('CLIENT_R2_TOKEN')
+    expect(error?.message).not.toContain('CLOUDFLARE_API_TOKEN')
+  })
+})
