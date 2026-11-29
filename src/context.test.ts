@@ -256,3 +256,56 @@ describe('secret over a YAML-shaped record', () => {
     expect(() => resolveSecret(secrets, 'KEY')).toThrow(/is empty/)
   })
 })
+
+describe('storeSecret', () => {
+  const input = (over: Partial<Parameters<typeof createApplyContext>[0]> = {}) => ({
+    secrets: {} as Record<string, string>,
+    imports: {},
+    projectRoot: '/p',
+    ...over,
+  })
+
+  test('with no writer it refuses, and says where a secret may be stored', async () => {
+    const ctx = createApplyContext(input())
+    await expect(ctx.storeSecret('ACCESS_CLIENT_SECRET', 'v')).rejects.toThrow(/outside an action/)
+    await expect(ctx.storeSecret('ACCESS_CLIENT_SECRET', 'v')).rejects.toThrow(/zbc run/)
+  })
+
+  test('with a writer it writes, and the same run then reads the value back', async () => {
+    const written: Array<[string, string]> = []
+    const ctx = createApplyContext(
+      input({ storeSecret: async (key, value) => void written.push([key, value]) }),
+    )
+    await ctx.storeSecret('ACCESS_CLIENT_SECRET', 'shown-once')
+    expect(written).toEqual([['ACCESS_CLIENT_SECRET', 'shown-once']])
+    expect(ctx.secret('ACCESS_CLIENT_SECRET')).toBe('shown-once')
+  })
+
+  test('a key no secrets.yaml would hold, or no value, is refused before the writer is asked', async () => {
+    const written: string[] = []
+    const ctx = createApplyContext(input({ storeSecret: async (key) => void written.push(key) }))
+    await expect(ctx.storeSecret('has space', 'v')).rejects.toThrow(/not a secrets.yaml key/)
+    await expect(ctx.storeSecret('9LIVES', 'v')).rejects.toThrow(/not a secrets.yaml key/)
+    await expect(ctx.storeSecret('EMPTY', '')).rejects.toThrow(/no value/)
+    expect(written).toEqual([])
+  })
+
+  test('a write that fails leaves the run reading what it read before', async () => {
+    const ctx = createApplyContext(
+      input({
+        secrets: { K: 'old' },
+        storeSecret: async () => {
+          throw new Error('sops said no')
+        },
+      }),
+    )
+    await expect(ctx.storeSecret('K', 'new')).rejects.toThrow(/sops said no/)
+    expect(ctx.secret('K')).toBe('old')
+  })
+
+  test('a full context from before storeSecret gains one that refuses', async () => {
+    const { storeSecret: _, ...older } = createApplyContext(input())
+    const ctx = ensureApplyContext(older as never)
+    await expect(ctx.storeSecret('K', 'v')).rejects.toThrow(/outside an action/)
+  })
+})

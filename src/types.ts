@@ -99,6 +99,12 @@ export interface ApplyContextInput {
   secrets: Record<string, string>
   imports: Record<string, unknown>
   projectRoot: string
+  /**
+   * How `ctx.storeSecret` writes, when this context may write at all. The
+   * engine supplies it to an action's body and to nothing else; see
+   * `ApplyContext.storeSecret`.
+   */
+  storeSecret?: (key: string, value: string) => Promise<void>
 }
 
 /** A `{ from, output }` reference into an imported instance's outputs. */
@@ -162,6 +168,23 @@ export interface ApplyContext extends ApplyContextInput {
    * it.
    */
   outputValue(ref: OutputRef, field: string): unknown
+  /**
+   * Put a value into this environment's secrets.yaml under `key`, encrypted as
+   * the rest of the file is. For the credential a provider shows once, at
+   * creation, and that something outside any apply will need later: an Access
+   * service token's client secret, a tunnel's run token, a key pair for a
+   * reader that is not this project.
+   *
+   * ONLY IN AN ACTION ([ADR-0023](../../../../../docs/adr/0023-a-credential-shown-once-is-stored-by-an-action.md)).
+   * Called from `apply`, `destroy` or a readiness probe it throws. An apply
+   * runs in CI, where a changed secrets.yaml is thrown away with the runner,
+   * and an apply that rewrites a committed file is no longer something that
+   * can be run twice to the same effect. An action is run by an operator, at a
+   * checkout, on purpose, and leaves a diff to commit.
+   *
+   * After it resolves, `ctx.secret(key)` in the same run returns the new value.
+   */
+  storeSecret(key: string, value: string): Promise<void>
 }
 
 /**

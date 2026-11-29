@@ -144,6 +144,42 @@ export function createApplyContext(input: ApplyContextInput): ApplyContext {
     outputValue(ref, field) {
       return resolveOutputValue(ref, input.imports, field)
     },
+    storeSecret: storeSecretOver(input),
+  }
+}
+
+/** A secrets.yaml key: what sops, a shell and an env var can all spell. */
+const SECRET_KEY = /^[A-Za-z_][A-Za-z0-9_]*$/
+
+/**
+ * `ctx.storeSecret`, over whatever writer the engine supplied.
+ *
+ * With no writer this is an apply, a destroy or a probe, and the refusal is the
+ * point: see `ApplyContext.storeSecret`. The key and the value are checked
+ * before the writer is asked, so a typo does not become a line in an encrypted
+ * file that then has to be found and removed.
+ */
+export function storeSecretOver(
+  input: ApplyContextInput,
+): (key: string, value: string) => Promise<void> {
+  return async (key, value) => {
+    if (!input.storeSecret) {
+      throw new Error(
+        `ctx.storeSecret("${key}") was called outside an action. A secret is stored only by ` +
+          '`zbc run <env> <instance> <action>`: an apply runs in CI, where a changed secrets.yaml is lost, ' +
+          'and must be safe to run twice. Move the mint into an action and let apply read the stored key.',
+      )
+    }
+    if (!SECRET_KEY.test(key)) {
+      throw new Error(
+        `ctx.storeSecret: "${key}" is not a secrets.yaml key (letters, digits and underscores, not starting with a digit)`,
+      )
+    }
+    if (typeof value !== 'string' || value === '') {
+      throw new Error(`ctx.storeSecret("${key}") was given no value to store`)
+    }
+    await input.storeSecret(key, value)
+    input.secrets[key] = value
   }
 }
 
@@ -169,7 +205,12 @@ export function ensureApplyContext(ctx: ApplyContextInput | ApplyContext): Apply
     return {
       ...candidate,
       outputValue: (ref, field) => resolveOutputValue(ref, candidate.imports, field),
+      storeSecret: candidate.storeSecret ?? storeSecretOver(candidate),
     }
+  }
+  // The same, one release on: a full context from before `storeSecret`.
+  if (typeof candidate.storeSecret !== 'function') {
+    return { ...candidate, storeSecret: storeSecretOver(candidate) }
   }
   return candidate
 }

@@ -114,3 +114,25 @@ describe('createTestContext', () => {
     expect(seen[1]).toBe('/somewhere')
   })
 })
+
+describe('createTestContext and storeSecret', () => {
+  test('by default it is an apply: storing throws, as it would on a deploy', async () => {
+    const ctx = createTestContext()
+    await expect(ctx.storeSecret('K', 'v')).rejects.toThrow(/outside an action/)
+    expect(ctx.secretsStored).toEqual({})
+  })
+
+  test('as an action it records what was stored and lets the body read it back', async () => {
+    const ctx = createTestContext({ action: true })
+    await ctx.storeSecret('ACCESS_CLIENT_SECRET', 'shown-once')
+    expect(ctx.secretsStored).toEqual({ ACCESS_CLIENT_SECRET: 'shown-once' })
+    expect(ctx.secret('ACCESS_CLIENT_SECRET')).toBe('shown-once')
+  })
+
+  test('storing does not write into the record the test passed in', async () => {
+    const secrets = { A: '1' }
+    const ctx = createTestContext({ secrets, action: true })
+    await ctx.storeSecret('B', '2')
+    expect(secrets).toEqual({ A: '1' })
+  })
+})

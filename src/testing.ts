@@ -21,6 +21,13 @@ export interface TestContextOptions {
   imports?: Record<string, unknown>
   /** Default `/zbc-test-project` — a path no test should be writing to. */
   projectRoot?: string
+  /**
+   * This context is an action's: `ctx.storeSecret` records what it was given
+   * in `secretsStored`. Default false, where it throws as it does in a real
+   * apply, so a module that stores from `apply` fails its test and not its
+   * first deploy.
+   */
+  action?: boolean
 }
 
 export interface TestApplyContext extends ApplyContext {
@@ -31,6 +38,8 @@ export interface TestApplyContext extends ApplyContext {
    * through either `output` or `outputValue`.
    */
   readonly outputsRead: string[]
+  /** What `ctx.storeSecret` was asked to store, by key. Empty unless `action`. */
+  readonly secretsStored: Record<string, string>
 }
 
 /**
@@ -51,10 +60,18 @@ export interface TestApplyContext extends ApplyContext {
  * ```
  */
 export function createTestContext(opts: TestContextOptions = {}): TestApplyContext {
+  const secretsStored: Record<string, string> = {}
   const base = createApplyContext({
-    secrets: opts.secrets ?? {},
+    secrets: { ...opts.secrets },
     imports: opts.imports ?? {},
     projectRoot: opts.projectRoot ?? '/zbc-test-project',
+    ...(opts.action
+      ? {
+          storeSecret: async (key: string, value: string) => {
+            secretsStored[key] = value
+          },
+        }
+      : {}),
   })
 
   const secretsRead: string[] = []
@@ -64,6 +81,7 @@ export function createTestContext(opts: TestContextOptions = {}): TestApplyConte
     ...base,
     secretsRead,
     outputsRead,
+    secretsStored,
     // Recorded before resolution, not after: a test asserting "this module
     // reads the secret its registry.json declares" has to see the ask even
     // when the ask is what failed.
