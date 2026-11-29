@@ -138,6 +138,60 @@ const buildSchema = z.object({
 })
 
 /**
+ * Poll `url` until its body contains `expected`, `consecutive` times in a row.
+ *
+ * A refused connection, a 5xx and an old version are all the same answer here,
+ * "not yet", because all three are what a deploy looks like from outside for
+ * its first seconds. Only the clock ends the wait, and the error then carries
+ * the last thing seen, since "timed out" alone does not say whether the Worker
+ * was down, old, or answering something else entirely.
+ *
+ * Exported for tests.
+ */
+export async function awaitServed(opts: {
+  url: string
+  expected: string
+  headers: Record<string, string>
+  timeoutMs: number
+  intervalMs: number
+  consecutive: number
+}): Promise<{ attempts: number; ms: number }> {
+  const started = Date.now()
+  let attempts = 0
+  let streak = 0
+  let last = 'no answer yet'
+  for (;;) {
+    attempts++
+    try {
+      const res = await fetch(opts.url, {
+        headers: opts.headers,
+        redirect: 'manual',
+        signal: AbortSignal.timeout(Math.max(opts.intervalMs, 10_000)),
+      })
+      const body = await res.text()
+      if (res.ok && body.includes(opts.expected)) {
+        streak++
+        if (streak >= opts.consecutive) return { attempts, ms: Date.now() - started }
+      } else {
+        streak = 0
+        last = `HTTP ${res.status}: ${body.slice(0, 200).replace(/\s+/g, ' ').trim() || '(empty body)'}`
+      }
+    } catch (err) {
+      streak = 0
+      last = `no response (${(err as Error).message})`
+    }
+    if (Date.now() - started + opts.intervalMs > opts.timeoutMs) {
+      throw new Error(
+        `${opts.url} did not name the deploy ${opts.expected} within ${Math.round(opts.timeoutMs / 1000)}s ` +
+          `(${attempts} request(s)). Last answer: ${last}. ` +
+          'wrangler accepted the deploy, so the code is uploaded; what answers at that address is not it yet, or does not report its id.',
+      )
+    }
+    await new Promise((resolve) => setTimeout(resolve, opts.intervalMs))
+  }
+}
+
+/**
  * The origin a route pattern answers on, for `deployUrl` when there is no
  * workers.dev URL to report.
  *
@@ -550,6 +604,47 @@ export const cloudflareModule = defineModule({
      */
     deployIdVar: z.string().optional(),
     /**
+     * Read the deploy id back from the Worker before the apply returns.
+     *
+     * wrangler exiting 0 says the upload was accepted. It does not say which
+     * version answers a request: the edge serves the old one for a while, a
+     * container keeps its old image, a route may point somewhere else. Seven
+     * consumers each wrote the same loop after `zbc apply` (poll a path until
+     * it names the commit just deployed, and only then tag or go on), and none
+     * of them shares a line with another.
+     *
+     * With this set, apply GETs `path` on the deployed Worker until the body
+     * contains the value of `deployIdVar`, `consecutive` times in a row, and
+     * fails when `timeoutMs` passes first, saying what the last answer was.
+     * What the path answers is the payload's job: a handler that returns its
+     * own var proves the Worker, and one that also asks its container proves
+     * the container.
+     *
+     * Needs `deployIdVar`: without an id in the artifact there is nothing to
+     * look for, and that is refused before anything is built.
+     *
+     * Why this is not a `ready` probe: the engine runs a probe only at an
+     * `imports` edge, and a deployed Worker is usually what nothing imports.
+     */
+    deployCheck: z
+      .object({
+        /** The path to GET, e.g. `/api/health`. */
+        path: z.string().startsWith('/'),
+        /**
+         * Where the Worker answers, e.g. `https://app.example.com`. Defaults to
+         * `deployUrl`. Required for a Worker whose hostname is a `custom_domain`
+         * in its own wrangler config, which leaves `deployUrl` empty.
+         */
+        origin: z.string().url().optional(),
+        /** Request headers: a literal, or `{ secret }` for a key of secrets.yaml. */
+        headers: z.record(z.union([z.string(), z.object({ secret: z.string() })])).default({}),
+        timeoutMs: z.number().int().positive().default(180_000),
+        intervalMs: z.number().int().positive().default(5_000),
+        /** Matching answers in a row before it counts: the edge serves old and new together for a while. */
+        consecutive: z.number().int().positive().default(2),
+      })
+      .optional(),
+    /**
      * For container-backed Workers: roll the CONTAINER APPLICATION to the new
      * image on deploy (`--containers-rollout immediate`) instead of wrangler's
      * gradual default. Set true whenever the image matters at deploy time.
@@ -627,6 +722,8 @@ export const cloudflareModule = defineModule({
   }),
   outputs: z.object({
     deployUrl: z.string(),
+    /** The value of `deployIdVar` this apply shipped; absent when that key is unset. */
+    deployId: z.string().optional(),
     /**
      * The deployed Worker's script name, parsed from wrangler's "Deployed
      * <name> triggers" confirmation. Lets dependents reference this worker
@@ -642,6 +739,22 @@ export const cloudflareModule = defineModule({
     const apiToken = config.apiToken
       ? ctx.output(config.apiToken, 'apiToken')
       : ctx.secret('CLOUDFLARE_API_TOKEN')
+
+    if (config.deployCheck && !config.deployIdVar) {
+      throw new Error(
+        'deployCheck is set but deployIdVar is not: the check looks for the deploy id in what the Worker answers, ' +
+          'and without deployIdVar no id is put in the Worker. Set deployIdVar to the var the Worker reports.',
+      )
+    }
+    //    Read before anything runs, for the same reason as the token.
+    const checkHeaders = Object.fromEntries(
+      Object.entries(config.deployCheck?.headers ?? {}).map(([name, value]) => [
+        name,
+        typeof value === 'string'
+          ? value
+          : ctx.secret(value.secret, { field: `deployCheck.headers.${name}` }),
+      ]),
+    )
 
     const env: NodeJS.ProcessEnv = {
       ...process.env,
@@ -797,7 +910,33 @@ export const cloudflareModule = defineModule({
       console.log(`  Set Worker secret: ${name}`)
     }
 
-    return { deployUrl, workerName }
+    // 5. Read the deploy id back. After the secrets: each push is a new
+    //    version of the script, and the one that must answer is the last.
+    const deployId = config.deployIdVar
+      ? resolvedVars.find((v) => v.name === config.deployIdVar)?.value
+      : undefined
+    if (config.deployCheck && deployId !== undefined) {
+      const origin = (config.deployCheck.origin ?? deployUrl).replace(/\/$/, '')
+      if (!origin) {
+        throw new Error(
+          'deployCheck has nowhere to ask: wrangler printed no workers.dev URL and this instance has no `routes`. ' +
+            'Set deployCheck.origin to where the Worker answers.',
+        )
+      }
+      const url = `${origin}${config.deployCheck.path}`
+      console.log(`  Waiting for ${url} to name ${deployId}`)
+      const { attempts, ms } = await awaitServed({
+        url,
+        expected: deployId,
+        headers: checkHeaders,
+        timeoutMs: config.deployCheck.timeoutMs,
+        intervalMs: config.deployCheck.intervalMs,
+        consecutive: config.deployCheck.consecutive,
+      })
+      console.log(`  Served: ${deployId} (${attempts} request(s), ${Math.round(ms / 1000)}s)`)
+    }
+
+    return { deployUrl, workerName, ...(deployId !== undefined ? { deployId } : {}) }
   },
   async destroy(config, ctx) {
     // Resolved exactly the way `apply` resolves it. The engine applies the

@@ -890,3 +890,127 @@ describe('cloudflare apply — deployIdVar names the deploy', () => {
     expect(calls).toHaveLength(0)
   })
 })
+
+/**
+ * `deployCheck` — the apply reads back what the Worker serves.
+ *
+ * Seven consumers each wrote this after `zbc apply`: poll a path until it names
+ * the commit just deployed. wrangler exiting 0 says the upload was accepted; it
+ * does not say which version answers, and the first answer after a deploy is
+ * often the old one.
+ */
+describe('cloudflare apply — deployCheck reads the deploy id back', () => {
+  const SHA = '0123456789abcdef0123456789abcdef01234567'
+  const realSha = process.env.GITHUB_SHA
+  const realFetch = globalThis.fetch
+  beforeEach(() => {
+    delete process.env.GITHUB_SHA
+  })
+  afterEach(() => {
+    globalThis.fetch = realFetch
+    if (realSha === undefined) delete process.env.GITHUB_SHA
+    else process.env.GITHUB_SHA = realSha
+  })
+
+  /** A Worker that answers each poll with the next body, repeating the last. */
+  function serve(bodies: Array<string | [string, number]>) {
+    const seen: Array<{ url: string; headers: Record<string, string> }> = []
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const next = bodies[Math.min(seen.length, bodies.length - 1)]!
+      seen.push({
+        url: typeof input === 'string' ? input : input.toString(),
+        headers: Object.fromEntries(new Headers(init?.headers).entries()),
+      })
+      const [body, status] = typeof next === 'string' ? [next, 200] : next
+      return new Response(body, { status })
+    }) as typeof fetch
+    return seen
+  }
+  const check = (over: Record<string, unknown> = {}) => ({
+    deployIdVar: 'BUILD_ID',
+    deployCheck: { path: '/api/health', origin: 'https://app.example', intervalMs: 1, ...over },
+  })
+  const stubEnv = { GITHUB_SHA: SHA }
+
+  test('the apply waits past the old version and returns once the new one answers', async () => {
+    const seen = serve(['{"build":"old"}', ['bad gateway', 502], `{"build":"${SHA}"}`])
+    const { error, result } = await runApply({ config: check(), stubEnv })
+
+    expect(error).toBeUndefined()
+    expect(seen.map((s) => s.url)).toEqual(Array(4).fill('https://app.example/api/health'))
+    expect((result as { deployId?: string }).deployId).toBe(SHA)
+  })
+
+  test('one matching answer between old ones is not enough: the edge serves both for a while', async () => {
+    const seen = serve([SHA, 'old', SHA, SHA])
+    const { error } = await runApply({ config: check(), stubEnv })
+
+    expect(error).toBeUndefined()
+    expect(seen).toHaveLength(4)
+  })
+
+  test('a Worker that never names the deploy fails the apply, saying what it answered', async () => {
+    serve(['{"build":"old"}'])
+    const { error } = await runApply({ config: check({ timeoutMs: 30 }), stubEnv })
+
+    expect(error?.message).toContain('https://app.example/api/health')
+    expect(error?.message).toContain(SHA)
+    expect(error?.message).toContain('{"build":"old"}')
+  })
+
+  test('with no origin given, the URL wrangler printed is the one polled', async () => {
+    const seen = serve([SHA])
+    const { error, result } = await runApply({
+      config: { deployIdVar: 'BUILD_ID', deployCheck: { path: '/health', intervalMs: 1 } },
+      stubEnv,
+    })
+
+    expect(error).toBeUndefined()
+    expect(result?.deployUrl).toMatch(/^https:/)
+    expect(seen[0]?.url).toBe(`${result?.deployUrl.replace(/\/$/, '')}/health`)
+  })
+
+  test('a header can carry a secret, for a path behind a token', async () => {
+    const seen = serve([SHA])
+    const { error } = await runApply({
+      config: check({ headers: { authorization: { secret: 'HEALTH_TOKEN' }, 'x-probe': 'zbc' } }),
+      secrets: { HEALTH_TOKEN: 'Bearer s3cret' },
+      stubEnv,
+    })
+
+    expect(error).toBeUndefined()
+    expect(seen[0]?.headers.authorization).toBe('Bearer s3cret')
+    expect(seen[0]?.headers['x-probe']).toBe('zbc')
+  })
+
+  test('the id an instance pinned in workerVars is the one expected', async () => {
+    const seen = serve(['v9.9.9'])
+    const { error, result } = await runApply({
+      config: { ...check(), workerVars: [{ name: 'BUILD_ID', value: 'v9.9.9' }] },
+      stubEnv,
+    })
+
+    expect(error).toBeUndefined()
+    expect(seen.length).toBeGreaterThan(0)
+    expect((result as { deployId?: string }).deployId).toBe('v9.9.9')
+  })
+
+  test('without deployIdVar there is nothing to look for: refused before wrangler runs', async () => {
+    serve([SHA])
+    const { error, calls } = await runApply({
+      config: { deployCheck: { path: '/api/health', origin: 'https://app.example' } },
+      stubEnv,
+    })
+
+    expect(error?.message).toContain('deployIdVar')
+    expect(calls).toHaveLength(0)
+  })
+
+  test('unset, the apply fetches nothing', async () => {
+    const seen = serve([SHA])
+    const { error } = await runApply({ config: { deployIdVar: 'BUILD_ID' }, stubEnv })
+
+    expect(error).toBeUndefined()
+    expect(seen).toHaveLength(0)
+  })
+})
