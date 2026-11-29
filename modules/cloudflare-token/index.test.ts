@@ -110,6 +110,7 @@ const GROUPS = [
 async function runApply(opts: {
   config?: Record<string, unknown>
   secrets?: Record<string, string>
+  imports?: Record<string, unknown>
   state?: StubState
 }): Promise<{ result?: Record<string, string>; error?: Error; calls: RecordedCall[] }> {
   const stub = installFetchStub({ permissionGroups: GROUPS, ...opts.state })
@@ -121,7 +122,7 @@ async function runApply(opts: {
   })
   const ctx = {
     secrets: { CLOUDFLARE_ROOT_TOKEN: 'root-tok', ...opts.secrets },
-    imports: {},
+    imports: opts.imports ?? {},
     projectRoot: '/tmp',
   }
   let result: Record<string, string> | undefined
@@ -321,6 +322,78 @@ describe('cloudflare-token apply — zone scoping', () => {
     expect(body.policies[0].resources).toEqual({
       'com.cloudflare.api.account.acct-1': { 'com.cloudflare.api.account.zone.*': '*' },
     })
+  })
+
+  // Three consumers hold a root token that can create tokens and do nothing
+  // else. A zone given by name needs "Zone Read" on that root to be looked up,
+  // so all three left `zones` unset and every token they mint covers every zone.
+  const zoneResources = (calls: RecordedCall[]) =>
+    (
+      byMethod(calls, 'POST', '/tokens')[0]!.body as {
+        policies: Array<{ resources: Record<string, unknown> }>
+      }
+    ).policies[0]!.resources
+
+  test('a zone given by id is used as it is: no lookup, so no Zone Read on the root', async () => {
+    const { error, calls } = await runApply({
+      config: { permissions: ['DNS Write'], zones: [{ id: 'zone-9' }] },
+    })
+    expect(error).toBeUndefined()
+    expect(byMethod(calls, 'GET', '/zones')).toHaveLength(0)
+    expect(zoneResources(calls)).toEqual({ 'com.cloudflare.api.account.zone.zone-9': '*' })
+  })
+
+  test('a zone id can come from an imported zone instance', async () => {
+    const { error, calls } = await runApply({
+      config: { permissions: ['DNS Write'], zones: [{ from: 'zone', output: 'zoneId' }] },
+      imports: { zone: { zoneId: 'zone-from-import' } },
+    })
+    expect(error).toBeUndefined()
+    expect(byMethod(calls, 'GET', '/zones')).toHaveLength(0)
+    expect(zoneResources(calls)).toEqual({
+      'com.cloudflare.api.account.zone.zone-from-import': '*',
+    })
+  })
+
+  test('names and ids mix, and only the name is looked up', async () => {
+    const { error, calls } = await runApply({
+      config: { permissions: ['DNS Write'], zones: ['cedarpad.com', { id: 'zone-9' }] },
+      state: { zones: { 'cedarpad.com': 'zone-1' } },
+    })
+    expect(error).toBeUndefined()
+    expect(byMethod(calls, 'GET', '/zones')).toHaveLength(1)
+    expect(zoneResources(calls)).toEqual({
+      'com.cloudflare.api.account.zone.zone-1': '*',
+      'com.cloudflare.api.account.zone.zone-9': '*',
+    })
+  })
+
+  test('a refused lookup says which permission the root lacks and how to do without it', async () => {
+    const { error, calls } = await runApply({
+      config: { permissions: ['DNS Write'], zones: ['cedarpad.com'] },
+      state: {
+        override: (method, url) =>
+          method === 'GET' && url.includes('/zones?name=')
+            ? {
+                success: false,
+                result: null,
+                errors: [{ code: 9109, message: 'Unauthorized to access requested resource' }],
+              }
+            : undefined,
+      },
+    })
+    expect(error?.message).toContain('cedarpad.com')
+    expect(error?.message).toContain('Zone Read')
+    expect(error?.message).toContain('{ id:')
+    expect(byMethod(calls, 'POST', '/tokens')).toHaveLength(0)
+  })
+
+  test('a zone reference naming an instance that is not imported fails before anything is minted', async () => {
+    const { error, calls } = await runApply({
+      config: { permissions: ['DNS Write'], zones: [{ from: 'ghost', output: 'zoneId' }] },
+    })
+    expect(error?.message).toContain('ghost')
+    expect(byMethod(calls, 'POST', '/tokens')).toHaveLength(0)
   })
 
   test('unknown zone name → hard error naming it, token never created', async () => {

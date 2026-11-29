@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto'
 import { z } from 'zod'
 import { defineModule } from '../../src/define-module'
-import { cf } from '../cloudflare-api'
+import { CfError, cf } from '../cloudflare-api'
 
 /**
  * cloudflare-token — mints scoped Cloudflare API tokens from ONE root
@@ -10,7 +10,7 @@ import { cf } from '../cloudflare-api'
  *
  * The root credential is an ACCOUNT-OWNED token (dash → Manage Account → API
  * Tokens) holding "Account API Tokens Write" — plus "Zone Read" if instances
- * use `zones`. It is the only Cloudflare secret at rest in secrets.yaml;
+ * name a zone in `zones` (an id needs none). It is the only Cloudflare secret at rest in secrets.yaml;
  * everything else is minted here and flows to dependents through imports.
  *
  * WHICH root is per-instance: `rootTokenSecret` names the secrets.yaml key,
@@ -33,7 +33,7 @@ import { cf } from '../cloudflare-api'
  * Permissions are configured by permission-group NAME (exact match against
  * `GET /accounts/{id}/tokens/permission_groups`, e.g. "Workers Scripts
  * Write"). Groups scoped `com.cloudflare.api.account.zone` land on a zone
- * policy — restricted to `zones` when given (names resolved via GET /zones),
+ * policy — restricted to `zones` when given (a name is resolved via GET /zones; an id is not),
  * else all zones of the account. Account-scoped groups land on an account
  * policy. Unknown names/zones are hard errors before anything mutates.
  *
@@ -200,11 +200,25 @@ export const cloudflareTokenModule = defineModule({
      */
     permissions: z.array(z.string()).nonempty(),
     /**
-     * Zone names restricting zone-scoped permission groups (resolved to zone
-     * ids via GET /zones — the root token then also needs "Zone Read"). Omit
-     * to grant zone-scoped groups on all zones of the account.
+     * The zones zone-scoped permission groups are restricted to. Omit to grant
+     * them on all zones of the account.
+     *
+     * An entry is a zone name, `{ id }`, or `{ from, output }` into an imported
+     * instance's output (a `cloudflare-zone`'s `zoneId`). A name is resolved
+     * via GET /zones, which the root token can only do if it also holds "Zone
+     * Read". A root that can create tokens and nothing else cannot, and three
+     * consumers with such a root left this unset, minting tokens that cover
+     * every zone. The id forms need no lookup.
      */
-    zones: z.array(z.string()).default([]),
+    zones: z
+      .array(
+        z.union([
+          z.string(),
+          z.object({ id: z.string() }),
+          z.object({ from: z.string(), output: z.string() }),
+        ]),
+      )
+      .default([]),
     /**
      * Which secrets.yaml key holds the root credential this instance mints
      * from. Defaults to CLOUDFLARE_ROOT_TOKEN — one name is enough until a repo
@@ -271,17 +285,32 @@ export const cloudflareTokenModule = defineModule({
       return matches
     })
 
-    // 2. Resolve zone names → ids (only when zone scoping is requested).
+    // 2. Resolve zones → ids (only when zone scoping is requested). An id or a
+    //    reference is taken as given; only a name costs a call.
     const zoneIds = await Promise.all(
-      config.zones.map(async (zoneName) => {
-        const zones = await cf<Array<{ id: string; name: string }>>(
-          rootToken,
-          'GET',
-          `/zones?name=${encodeURIComponent(zoneName)}`,
-        )
-        const zone = zones[0]
-        if (!zone) throw new Error(`Zone "${zoneName}" not found (root token needs "Zone Read")`)
-        return zone.id
+      config.zones.map(async (zone, i) => {
+        if (typeof zone !== 'string') {
+          return 'id' in zone ? zone.id : ctx.output(zone, `zones[${i}]`)
+        }
+        let found: Array<{ id: string; name: string }>
+        try {
+          found = await cf<Array<{ id: string; name: string }>>(
+            rootToken,
+            'GET',
+            `/zones?name=${encodeURIComponent(zone)}`,
+          )
+        } catch (err) {
+          if (!(err instanceof CfError)) throw err
+          throw new Error(
+            `Could not look up zone "${zone}" by name: ${err.message}\n` +
+              `  Looking a zone up needs "Zone Read" on the root token. A root that only creates tokens does not have it: ` +
+              `give the zone by id instead, \`zones: [{ id: '<zone id>' }]\`, or \`{ from, output }\` into a cloudflare-zone instance's \`zoneId\`.`,
+            { cause: err },
+          )
+        }
+        const match = found[0]
+        if (!match) throw new Error(`Zone "${zone}" not found (root token needs "Zone Read")`)
+        return match.id
       }),
     )
 
