@@ -82,6 +82,16 @@ import { cf } from '../cloudflare-api'
 // prints no secret: it requires the stored key and the token to exist, and
 // says which action to run when either does not.
 //
+// ── Unless the secret is held somewhere else ─────────────────────────────
+// A gate and the key to it often have different owners: the application sits
+// on this project's hostname, and the token it admits belongs to a Worker
+// deployed from another repository, or to a bridge whose secrets are another
+// environment's. Requiring the secret here would copy a credential to readers
+// who have no use for it, for a check that only asks whether the key is there.
+// `serviceTokenHeldElsewhere: true` says so: the apply still requires the
+// token to exist, and `mint` and `rotate` are refused, since a secret they
+// stored here would be in the wrong place.
+//
 // There is deliberately no `destroy`. Destroying an Access application does not
 // tidy anything up, it takes the lock off the door.
 
@@ -216,7 +226,8 @@ const configSchema = z
      * Kept from the module this replaces, where it was required. Cloudflare
      * returns a service token's secret exactly once, at creation, so the token
      * is created by the `mint` action, which stores the secret, and never by
-     * `apply`. Needs `serviceTokenSecret`.
+     * `apply`. Needs `serviceTokenSecret`, or `serviceTokenHeldElsewhere` for
+     * a token another repository or environment owns.
      */
     serviceTokenName: z.string().min(1).optional(),
     /**
@@ -226,6 +237,13 @@ const configSchema = z
      * put the secret you hold under the key, or run `rotate` if nobody holds it.
      */
     serviceTokenSecret: z.string().min(1).optional(),
+    /**
+     * The token named by `serviceTokenName` is somebody else's: minted, kept
+     * and rotated in another repository or environment, and only admitted
+     * here. In place of `serviceTokenSecret`. The apply finds the token by
+     * name and fails if it is absent; `mint` and `rotate` are refused.
+     */
+    serviceTokenHeldElsewhere: z.literal(true).optional(),
     /**
      * Gone: rotating is the `rotate` action now. `false` is still accepted so
      * an instance that spelled the old default out keeps parsing.
@@ -382,7 +400,11 @@ const configSchema = z
       })
     }
 
-    if (config.serviceTokenName !== undefined && config.serviceTokenSecret === undefined) {
+    if (
+      config.serviceTokenName !== undefined &&
+      config.serviceTokenSecret === undefined &&
+      config.serviceTokenHeldElsewhere === undefined
+    ) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
         path: ['serviceTokenSecret'],
@@ -391,7 +413,29 @@ const configSchema = z
           "token's client secret. For a token that already exists, name the key the secret is " +
           'under (or put it there); if nobody holds the secret, name a key and run ' +
           '`zbc run <env> <instance> rotate --yes`. For a new token, name a key and run ' +
-          '`zbc run <env> <instance> mint` before the first apply.',
+          '`zbc run <env> <instance> mint` before the first apply. If the token is another ' +
+          "repository's or environment's and its secret is kept there, set " +
+          'serviceTokenHeldElsewhere: true instead.',
+      })
+    }
+
+    if (config.serviceTokenHeldElsewhere !== undefined && config.serviceTokenSecret !== undefined) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['serviceTokenHeldElsewhere'],
+        message:
+          "serviceTokenHeldElsewhere says this environment does not hold the token's secret, and " +
+          'serviceTokenSecret names where it holds it: keep one.',
+      })
+    }
+
+    if (config.serviceTokenHeldElsewhere !== undefined && config.serviceTokenName === undefined) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['serviceTokenHeldElsewhere'],
+        message:
+          'serviceTokenHeldElsewhere is about the token serviceTokenName names, and this ' +
+          'instance names none: set serviceTokenName, or remove the key.',
       })
     }
 
@@ -1000,10 +1044,21 @@ async function findServiceToken(
 }
 
 /** What an action needs from the config, checked once and said plainly. */
-function mintedToken(config: { serviceTokenName?: string; serviceTokenSecret?: string }): {
+function mintedToken(config: {
+  serviceTokenName?: string
+  serviceTokenSecret?: string
+  serviceTokenHeldElsewhere?: true
+}): {
   name: string
   secretKey: string
 } {
+  if (config.serviceTokenName !== undefined && config.serviceTokenHeldElsewhere) {
+    throw new Error(
+      `service token "${config.serviceTokenName}" is declared serviceTokenHeldElsewhere: its secret is ` +
+        'kept by another repository or environment, so it is minted and rotated there. A secret ' +
+        'stored from here would be one its holder never receives.',
+    )
+  }
   if (config.serviceTokenName === undefined || config.serviceTokenSecret === undefined) {
     throw new Error(
       'this instance mints no service token: it declares no serviceTokenName. ' +
@@ -1339,8 +1394,11 @@ export const cloudflareAccessModule = defineModule({
       if (!svc) {
         throw new Error(
           `Service token "${config.serviceTokenName}" does not exist yet. An apply does not create it, ` +
-            'because its secret is shown once and only an action may store it: run ' +
-            '`zbc run <env> <this instance> mint`, commit secrets.yaml, and apply again.',
+            (config.serviceTokenHeldElsewhere
+              ? 'and this instance says the token is held elsewhere: mint it where its secret is kept, ' +
+                'then apply again.'
+              : 'because its secret is shown once and only an action may store it: run ' +
+                '`zbc run <env> <this instance> mint`, commit secrets.yaml, and apply again.'),
         )
       }
       console.log(`  Service token "${config.serviceTokenName}" (${svc.id}) exists`)

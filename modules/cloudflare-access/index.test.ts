@@ -850,6 +850,32 @@ describe('the machine-only shape the vendored module could express', () => {
     sessionDuration: '0s',
   }
 
+  test('a token held elsewhere is admitted by name with no secret here, and is never minted or rotated here', async () => {
+    const elsewhere = { ...machine, serviceTokenSecret: undefined, serviceTokenHeldElsewhere: true }
+    const world = emptyWorld()
+    installFetch(world)
+
+    // Absent: the apply refuses and points away from this instance's actions.
+    await expect(apply(elsewhere)).rejects.toThrow(
+      /held elsewhere: mint it where its secret is kept/,
+    )
+    await expect(act('mint', elsewhere)).rejects.toThrow(/serviceTokenHeldElsewhere/)
+    await expect(act('rotate', elsewhere)).rejects.toThrow(/serviceTokenHeldElsewhere/)
+    expect(world.tokens).toHaveLength(0)
+
+    // Present (its owner minted it): the apply admits it and reads no secret.
+    world.tokens.push({ id: 'tok-1', name: 'cedarpad-edge-worker', client_id: 'cid.access' })
+    const bare = createTestContext({ secrets: {}, imports: ctx.imports })
+    const out = await apply(elsewhere, bare)
+    expect(out.clientId).toBe('cid.access')
+    expect(bare.secretsRead).not.toContain('DOOR_SECRET')
+    expect(world.policies[0]).toMatchObject({ decision: 'non_identity' })
+
+    // One or the other, and only about a named token.
+    expect(() => parse({ ...machine, serviceTokenHeldElsewhere: true })).toThrow(/keep one/)
+    expect(() => parse({ serviceTokenHeldElsewhere: true })).toThrow(/names none/)
+  })
+
   test('one Service Auth policy, the minted token, no cookie and no people', async () => {
     const world = emptyWorld()
     installFetch(world)
