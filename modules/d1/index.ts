@@ -150,11 +150,14 @@ function isDuplicateColumn(err: unknown): boolean {
  * environment, as they reach the `cloudflare` module's wrangler calls, and
  * wrangler is the project's own (`node_modules/.bin/wrangler`) when there is
  * one, else `bunx wrangler` on node: never `--bun`, which the `cloudflare`
- * module's header explains.
+ * module's header explains. `wranglerWorkdir` names the package whose wrangler
+ * it is instead, and then there is no fallback: a named wrangler that is not
+ * installed is an error, not a different version.
  */
 function applyMigrations(opts: {
   projectRoot: string
   migrationsDir: string
+  wranglerWorkdir?: string
   accountId: string
   apiToken: string
   databaseName: string
@@ -177,8 +180,17 @@ function applyMigrations(opts: {
         ],
       }),
     )
-    const local = path.join(opts.projectRoot, 'node_modules', '.bin', 'wrangler')
-    const [cmd, pre] = fs.existsSync(local) ? [local, []] : ['bunx', ['wrangler']]
+    const local = path.join(
+      opts.projectRoot,
+      opts.wranglerWorkdir ?? '',
+      'node_modules',
+      '.bin',
+      'wrangler',
+    )
+    const [cmd, pre] =
+      fs.existsSync(local) || opts.wranglerWorkdir !== undefined
+        ? [local, []]
+        : ['bunx', ['wrangler']]
     const args = [
       ...pre,
       'd1',
@@ -261,6 +273,16 @@ export const d1Module = defineModule({
      */
     migrationsDir: z.string().optional(),
     /**
+     * The package whose wrangler runs `migrationsDir`, relative to the project
+     * root: the Worker's own, `apps/server`, in a workspace that installs
+     * wrangler there and not at the root. The migrator is then the version the
+     * deploy uses, pinned by one manifest. Without it the root's wrangler runs,
+     * or `bunx wrangler` when the root has none. With it there is no fallback:
+     * a wrangler missing from that package fails the apply before anything is
+     * called.
+     */
+    wranglerWorkdir: z.string().min(1).optional(),
+    /**
      * Columns added to an existing table, applied after `statements`. Separate
      * from them because `ALTER TABLE … ADD COLUMN` is the one thing SQLite
      * gives no `IF NOT EXISTS` spelling, so replaying it needs the
@@ -278,6 +300,27 @@ export const d1Module = defineModule({
     const apiToken = apiTokenFor(config.apiToken, ctx)
     const OPTS = optsFor(config.apiToken)
     const { accountId, databaseName } = config
+
+    if (config.wranglerWorkdir !== undefined) {
+      if (config.migrationsDir === undefined) {
+        throw new Error(
+          'wranglerWorkdir names the wrangler that runs migrationsDir, and this instance declares no migrationsDir: set it, or remove the key.',
+        )
+      }
+      const named = path.join(
+        ctx.projectRoot,
+        config.wranglerWorkdir,
+        'node_modules',
+        '.bin',
+        'wrangler',
+      )
+      if (!fs.existsSync(named)) {
+        throw new Error(
+          `wranglerWorkdir "${config.wranglerWorkdir}" has no wrangler installed (${named}). ` +
+            'Install the project, or name the package that depends on wrangler.',
+        )
+      }
+    }
 
     // Checked before anything is called: a typo'd folder must not leave a
     // freshly created, empty database behind it.
@@ -324,6 +367,7 @@ export const d1Module = defineModule({
       const said = applyMigrations({
         projectRoot: ctx.projectRoot,
         migrationsDir: config.migrationsDir,
+        wranglerWorkdir: config.wranglerWorkdir,
         accountId,
         apiToken,
         databaseName,

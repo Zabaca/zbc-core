@@ -474,6 +474,49 @@ exit 0
         }))
       : []
 
+  test('wranglerWorkdir runs that package’s wrangler and no other, and a missing one stops the apply first', async () => {
+    const { root, log } = project()
+    // The Worker's package has its own wrangler; the root's must not be the one that runs.
+    const pkgBin = join(root, 'apps', 'server', 'node_modules', '.bin')
+    fs.mkdirSync(pkgBin, { recursive: true })
+    fs.writeFileSync(join(pkgBin, 'wrangler'), STUB, { mode: 0o755 })
+    fs.writeFileSync(join(root, 'node_modules', '.bin', 'wrangler'), '#!/bin/sh\nexit 9\n', {
+      mode: 0o755,
+    })
+    const calls = installFetchStub({ databases: [['northfield-forms', 'uuid-forms']] })
+    await d1Module.apply(
+      config({
+        databaseName: 'northfield-forms',
+        migrationsDir: 'db/migrations',
+        wranglerWorkdir: 'apps/server',
+      }),
+      createTestContext({ secrets: { CLOUDFLARE_API_TOKEN: 'tok' }, projectRoot: root }),
+    )
+    expect(runs(log)).toHaveLength(1)
+
+    // Named and not installed: no fallback to the root's or to bunx, and nothing is called.
+    const before = calls.length
+    await expect(
+      d1Module.apply(
+        config({
+          databaseName: 'northfield-forms',
+          migrationsDir: 'db/migrations',
+          wranglerWorkdir: 'apps/nowhere',
+        }),
+        createTestContext({ secrets: { CLOUDFLARE_API_TOKEN: 'tok' }, projectRoot: root }),
+      ),
+    ).rejects.toThrow(/apps\/nowhere" has no wrangler installed/)
+    expect(calls).toHaveLength(before)
+    expect(runs(log)).toHaveLength(1)
+
+    await expect(
+      d1Module.apply(
+        config({ databaseName: 'northfield-forms', wranglerWorkdir: 'apps/server' }),
+        createTestContext({ secrets: { CLOUDFLARE_API_TOKEN: 'tok' }, projectRoot: root }),
+      ),
+    ).rejects.toThrow(/declares no migrationsDir/)
+  })
+
   test('wrangler applies the folder to the resolved database, by id, with this instance’s credential', async () => {
     const { root, log } = project()
     installFetchStub({ databases: [['northfield-forms', 'uuid-forms']] })
