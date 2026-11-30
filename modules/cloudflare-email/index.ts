@@ -220,38 +220,85 @@ export function classifySendingDns(readings: SendingDnsReading[]): SendingDnsVer
   }
 }
 
-/** The zone id: the literal, or the imported instance's output a reference names. */
-function zoneIdFor(
-  zoneId: string | { from: string; output: string },
+/**
+ * The zone id, however this instance chose to say it.
+ *
+ * A name costs one `GET /zones?name=` and needs Zone Read on the token; an id
+ * or a reference costs nothing. Resolved ONCE per apply and per destroy,
+ * because a dozen endpoint templates read it.
+ */
+async function zoneIdFor(
+  config: { zone?: string; zoneId?: string | { from: string; output: string } },
   ctx: Pick<ApplyContext, 'output'>,
-): string {
-  return typeof zoneId === 'string' ? zoneId : ctx.output(zoneId, 'zoneId')
+  token: string,
+  opts: CfOptions,
+): Promise<string> {
+  if (config.zoneId !== undefined) {
+    return typeof config.zoneId === 'string' ? config.zoneId : ctx.output(config.zoneId, 'zoneId')
+  }
+  const name = config.zone as string
+  const zones = await cf<Array<{ id: string; name: string }>>(
+    token,
+    'GET',
+    `/zones?name=${encodeURIComponent(name)}`,
+    undefined,
+    opts,
+  )
+  const zone = zones[0]
+  if (!zone) {
+    throw new Error(
+      `Zone "${name}" not found: either it is not in this Cloudflare account, or the token lacks Zone Read. ` +
+        'Give `zoneId` instead to skip the lookup.',
+    )
+  }
+  return zone.id
 }
 
 export const cloudflareEmailModule = defineModule({
   name: 'cloudflare-email',
-  configSchema: z.object({
-    /** Cloudflare account id (dashboard URL, not a secret). */
-    accountId: z.string(),
-    /** Where the token comes from when it is not CLOUDFLARE_API_TOKEN; see `apiTokenSchema`. */
-    apiToken: apiTokenSchema.optional(),
-    /**
-     * Zone id of the apex zone (e.g. cedarpad.com's zone): the id itself, or
-     * `{ from, output }` into an imported `cloudflare-zone` instance's `zoneId`,
-     * so a zone this environment creates is not pasted back in by hand.
-     */
-    zoneId: z.union([z.string(), z.object({ from: z.string(), output: z.string() })]),
-    /** Email domain: the zone apex or a subdomain of it (e.g. mail.cedarpad.com). */
-    domain: z.string(),
-    /** Onboard the domain for outbound sending (SPF/DKIM/DMARC/bounce-MX). */
-    enableSending: z.boolean().default(true),
-    /** Enable inbound routing (MX records) + rules below. */
-    enableRouting: z.boolean().default(false),
-    /** Catch-all rule for the domain. Omit to leave catch-all untouched. */
-    catchAll: catchAllSchema.optional(),
-    /** Literal-address rules (localPart @ domain). */
-    addresses: z.array(addressSchema).default([]),
-  }),
+  configSchema: z
+    .object({
+      /** Cloudflare account id (dashboard URL, not a secret). */
+      accountId: z.string(),
+      /** Where the token comes from when it is not CLOUDFLARE_API_TOKEN; see `apiTokenSchema`. */
+      apiToken: apiTokenSchema.optional(),
+      /**
+       * Zone id of the apex zone (e.g. cedarpad.com's zone): the id itself, or
+       * `{ from, output }` into an imported `cloudflare-zone` instance's `zoneId`,
+       * so a zone this environment creates is not pasted back in by hand.
+       */
+      zoneId: z.union([z.string(), z.object({ from: z.string(), output: z.string() })]).optional(),
+      /**
+       * The same zone BY NAME (`example.com`), in place of `zoneId`: an id is the
+       * one value an instance file cannot derive, so it was the one an operator
+       * copied out of a dashboard. Resolved with `GET /zones?name=` and the token
+       * this module already holds, which then needs Zone Read as well. Exactly
+       * one of `zone` and `zoneId` is required.
+       */
+      zone: z.string().min(1).optional(),
+      /** Email domain: the zone apex or a subdomain of it (e.g. mail.cedarpad.com). */
+      domain: z.string(),
+      /** Onboard the domain for outbound sending (SPF/DKIM/DMARC/bounce-MX). */
+      enableSending: z.boolean().default(true),
+      /** Enable inbound routing (MX records) + rules below. */
+      enableRouting: z.boolean().default(false),
+      /** Catch-all rule for the domain. Omit to leave catch-all untouched. */
+      catchAll: catchAllSchema.optional(),
+      /** Literal-address rules (localPart @ domain). */
+      addresses: z.array(addressSchema).default([]),
+    })
+    .superRefine((config, ctx) => {
+      // Exactly one. Two spellings that can disagree is a bug that only shows
+      // up as email provisioned into the wrong zone.
+      const given = [config.zone, config.zoneId].filter((x) => x !== undefined).length
+      if (given !== 1) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['zoneId'],
+          message: 'exactly one of `zoneId` (an id or a reference) and `zone` (a name) is required',
+        })
+      }
+    }),
   outputs: z.object({
     sendingEnabled: z.boolean(),
     routingEnabled: z.boolean(),
@@ -267,7 +314,7 @@ export const cloudflareEmailModule = defineModule({
     const OPTS = optsFor(config.apiToken)
 
     const { accountId, domain } = config
-    const zoneId = zoneIdFor(config.zoneId, ctx)
+    const zoneId = await zoneIdFor(config, ctx, token, OPTS)
     const dnsStatus: Record<string, string> = {}
     let sendingEnabled = false
     let routingEnabled = false
@@ -478,7 +525,7 @@ export const cloudflareEmailModule = defineModule({
     const token = apiTokenFor(config.apiToken, ctx)
     const OPTS = optsFor(config.apiToken)
     const { domain } = config
-    const zoneId = zoneIdFor(config.zoneId, ctx)
+    const zoneId = await zoneIdFor(config, ctx, token, OPTS)
 
     console.log(`  ⚠ DESTROYING email config for ${domain}: mail for this domain WILL STOP.`)
 

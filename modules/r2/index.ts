@@ -33,6 +33,34 @@ const optsFor = (source: ApiTokenSource | undefined): CfOptions => ({
   hints: { 10000: tokenScopeHint(source, 'the Account → Workers R2 Storage: Edit scope') },
 })
 
+/** One declared expiry rule, before it is turned into the API's shape. */
+export interface LifecycleRule {
+  id: string
+  prefix?: string
+  deleteAfterDays: number
+  enabled: boolean
+}
+
+/**
+ * Declared rules as the body of `PUT /accounts/{a}/r2/buckets/{b}/lifecycle`.
+ * Pure, and exported so the mapping (days to `maxAge` seconds, an absent prefix
+ * to the whole bucket) is assertable without a bucket.
+ */
+export function lifecycleBody(rules: LifecycleRule[]): {
+  rules: Array<Record<string, unknown>>
+} {
+  return {
+    rules: rules.map((rule) => ({
+      id: rule.id,
+      enabled: rule.enabled,
+      conditions: { prefix: rule.prefix ?? '' },
+      deleteObjectsTransition: {
+        condition: { type: 'Age', maxAge: rule.deleteAfterDays * 86400 },
+      },
+    })),
+  }
+}
+
 export const r2Module = defineModule({
   name: 'r2',
   configSchema: z.object({
@@ -47,6 +75,36 @@ export const r2Module = defineModule({
      * applied at creation; Cloudflare doesn't support relocating a bucket.
      */
     locationHint: z.string().optional(),
+    /**
+     * Object-expiry rules for this bucket, declared rather than clicked. Each
+     * entry deletes objects under `prefix` (the whole bucket when omitted)
+     * `deleteAfterDays` days after they were uploaded.
+     *
+     * The API has no per-rule endpoint, so an apply PUTs the WHOLE set and the
+     * result is the set declared here. That is the point (retention is config,
+     * and a re-apply repairs a rule somebody changed in the dashboard) and also
+     * the caveat: a rule that exists only in the dashboard is removed by the
+     * next apply. OMIT the field to manage lifecycle elsewhere: an absent
+     * `lifecycle` sends no request and leaves whatever the bucket has.
+     *
+     * An EMPTY array is a declaration of NO rules, and this module PUTs
+     * `{"rules": []}` for it. That is what the endpoint's shape implies and not
+     * something that has been run: if Cloudflare refuses it the apply throws.
+     */
+    lifecycle: z
+      .array(
+        z.object({
+          /** Rule id: stable, and what the API keys the rule on. */
+          id: z.string(),
+          /** Key prefix the rule applies to. Omit for the whole bucket. */
+          prefix: z.string().optional(),
+          /** Age at deletion, in days from upload. */
+          deleteAfterDays: z.number().int().positive(),
+          /** Declared but off: keeps the rule visible without it running. */
+          enabled: z.boolean().default(true),
+        }),
+      )
+      .optional(),
   }),
   outputs: z.object({
     bucketName: z.string(),
@@ -80,6 +138,26 @@ export const r2Module = defineModule({
       )
       console.log(
         `  Created bucket "${config.bucketName}"${config.locationHint ? ` (${config.locationHint})` : ''}`,
+      )
+    }
+
+    if (config.lifecycle) {
+      // PUT is the whole rule set, so this is idempotent by construction: the
+      // same declaration applied twice leaves the same rules. `maxAge` is
+      // seconds from upload, which is why the config says days.
+      await cf(
+        apiToken,
+        'PUT',
+        `${base}/${encodeURIComponent(config.bucketName)}/lifecycle`,
+        lifecycleBody(config.lifecycle),
+        OPTS,
+      )
+      console.log(
+        config.lifecycle.length === 0
+          ? `  Lifecycle on "${config.bucketName}": no rules`
+          : `  Lifecycle set on "${config.bucketName}": ${config.lifecycle
+              .map((r) => `${r.id} (${r.prefix ?? '*'} after ${r.deleteAfterDays}d)`)
+              .join(', ')}`,
       )
     }
 

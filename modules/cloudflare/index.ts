@@ -505,6 +505,85 @@ function patchBindings(
   }
 }
 
+/** One Worker custom domain as the account-level API lists it. */
+export interface LiveCustomDomain {
+  id: string
+  hostname: string
+  service: string
+}
+
+/**
+ * The hostnames declared as `custom_domain: true` routes in a parsed wrangler
+ * config: the top-level block and, when `wranglerEnv` is set, that env block.
+ */
+export function declaredCustomDomains(
+  config: Record<string, unknown>,
+  wranglerEnv?: string,
+): string[] {
+  const blocks: Array<Record<string, unknown>> = [config]
+  if (wranglerEnv) {
+    const envBlock = (config.env as Record<string, Record<string, unknown>> | undefined)?.[
+      wranglerEnv
+    ]
+    if (envBlock) blocks.push(envBlock)
+  }
+  const hosts: string[] = []
+  for (const block of blocks) {
+    for (const route of (block.routes as Array<Record<string, unknown>> | undefined) ?? []) {
+      if (route.custom_domain === true && typeof route.pattern === 'string') {
+        hosts.push(route.pattern)
+      }
+    }
+  }
+  return hosts
+}
+
+/**
+ * The custom domains attached to `service` that the config no longer declares.
+ *
+ * `wrangler deploy` adds a custom domain the config names and never removes one
+ * it stopped naming, so a hostname deleted from `wrangler.jsonc` goes on serving
+ * the Worker, with its DNS record and certificate, until somebody notices.
+ * `pruneCustomDomains` closes that: after a deploy, every live domain on THIS
+ * worker that is not in the declared list is deleted, which removes the record
+ * and the certificate Cloudflare provisioned for it. Scoped to the service so an
+ * apply can never touch another Worker's hostnames. Pure; exported for tests.
+ */
+export function undeclaredCustomDomains(
+  declared: string[],
+  live: LiveCustomDomain[],
+  service: string,
+): LiveCustomDomain[] {
+  const keep = new Set(declared.map((h) => h.toLowerCase()))
+  return live.filter((d) => d.service === service && !keep.has(d.hostname.toLowerCase()))
+}
+
+/** One call to the Workers custom-domains API; this module otherwise speaks only through wrangler. */
+async function workerDomains<T>(
+  apiToken: string,
+  accountId: string,
+  method: 'GET' | 'DELETE',
+  id?: string,
+): Promise<T> {
+  const res = await fetch(
+    `https://api.cloudflare.com/client/v4/accounts/${accountId}/workers/domains${id ? `/${id}` : ''}`,
+    { method, headers: { Authorization: `Bearer ${apiToken}` } },
+  )
+  const body = (await res.json().catch(() => null)) as {
+    success?: boolean
+    result?: T
+    errors?: Array<{ code?: number; message?: string }>
+  } | null
+  if (!res.ok || !body?.success) {
+    const said = (body?.errors ?? []).map((e) => `${e.code ?? ''} ${e.message ?? ''}`.trim())
+    throw new Error(
+      `pruneCustomDomains: ${method} workers/domains answered ${res.status}${said.length ? `: ${said.join('; ')}` : ''}. ` +
+        'The deploy token needs Account → Workers Scripts: Edit to list and remove custom domains.',
+    )
+  }
+  return body.result as T
+}
+
 export const cloudflareModule = defineModule({
   name: 'cloudflare',
   configSchema: z.object({
@@ -719,6 +798,15 @@ export const cloudflareModule = defineModule({
      * apply.
      */
     routes: z.array(z.string()).default([]),
+    /**
+     * After the deploy, remove every custom domain attached to THIS Worker that
+     * its wrangler config no longer declares (`routes` entries with
+     * `custom_domain: true`). wrangler attaches what the config names and never
+     * detaches what it stopped naming. Off by default, because it deletes: a
+     * hostname attached in the dashboard and never written into the config is
+     * removed by the next apply. Needs a wrangler.jsonc/wrangler.json.
+     */
+    pruneCustomDomains: z.boolean().default(false),
   }),
   outputs: z.object({
     deployUrl: z.string(),
@@ -808,21 +896,30 @@ export const cloudflareModule = defineModule({
     //     assets dir) still resolve; comments don't survive the round-trip,
     //     but the file is throwaway (deleted after deploy).
     let generatedConfig: string | undefined
-    if (resolvedBindings.length > 0) {
+    //     The declared custom domains are read from the same parse, before the
+    //     bindings are patched in and before anything deploys, so a config that
+    //     cannot be read stops the apply while nothing has changed.
+    let declaredDomains: string[] | undefined
+    if (resolvedBindings.length > 0 || config.pruneCustomDomains) {
       const configPath = ['wrangler.jsonc', 'wrangler.json']
         .map((f) => path.join(workdir, f))
         .find((f) => fs.existsSync(f))
       if (!configPath) {
         throw new Error(
-          `bindings require a wrangler.jsonc/wrangler.json in ${config.workdir} (wrangler.toml is not supported)`,
+          `bindings and pruneCustomDomains require a wrangler.jsonc/wrangler.json in ${config.workdir} (wrangler.toml is not supported)`,
         )
       }
       const parsed = JSON.parse(
         stripTrailingCommas(stripJsoncComments(fs.readFileSync(configPath, 'utf8'))),
       ) as Record<string, unknown>
-      patchBindings(parsed, resolvedBindings, config.wranglerEnv)
-      generatedConfig = path.join(workdir, 'wrangler.zbc-generated.json')
-      fs.writeFileSync(generatedConfig, JSON.stringify(parsed, null, 2))
+      if (config.pruneCustomDomains) {
+        declaredDomains = declaredCustomDomains(parsed, config.wranglerEnv)
+      }
+      if (resolvedBindings.length > 0) {
+        patchBindings(parsed, resolvedBindings, config.wranglerEnv)
+        generatedConfig = path.join(workdir, 'wrangler.zbc-generated.json')
+        fs.writeFileSync(generatedConfig, JSON.stringify(parsed, null, 2))
+      }
     }
 
     // 3. Deploy. Creates/updates the Worker script (+ assets, DO, container).
@@ -908,6 +1005,24 @@ export const cloudflareModule = defineModule({
         )
       }
       console.log(`  Set Worker secret: ${name}`)
+    }
+
+    // 4b. Custom domains the config stopped declaring. After the deploy, so
+    //     the ones it DOES declare have just been (re)attached by wrangler and
+    //     the diff is against the current truth; scoped to the worker wrangler
+    //     just said it deployed.
+    if (declaredDomains !== undefined) {
+      const live = await workerDomains<LiveCustomDomain[]>(apiToken, config.accountId, 'GET')
+      const stale = undeclaredCustomDomains(declaredDomains, live, workerName)
+      for (const domain of stale) {
+        await workerDomains(apiToken, config.accountId, 'DELETE', domain.id)
+        console.log(`  Removed custom domain ${domain.hostname} (no longer declared)`)
+      }
+      if (stale.length === 0) {
+        console.log(
+          `  Custom domains: ${declaredDomains.join(', ') || '(none declared)'}; nothing undeclared`,
+        )
+      }
     }
 
     // 5. Read the deploy id back. After the secrets: each push is a new

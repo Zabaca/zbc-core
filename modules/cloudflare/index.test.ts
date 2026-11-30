@@ -3,7 +3,7 @@ import { execSync } from 'node:child_process'
 import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
-import { cloudflareModule, routeUrl } from './index'
+import { cloudflareModule, declaredCustomDomains, routeUrl, undeclaredCustomDomains } from './index'
 
 /**
  * End-to-end resolver tests for the cloudflare module.
@@ -1012,5 +1012,38 @@ describe('cloudflare apply: deployCheck reads the deploy id back', () => {
 
     expect(error).toBeUndefined()
     expect(seen).toHaveLength(0)
+  })
+})
+
+describe('pruneCustomDomains', () => {
+  const wranglerConfig = {
+    routes: [
+      { pattern: 'app.example.com', custom_domain: true },
+      { pattern: 'example.com/api/*', zone_name: 'example.com' },
+    ],
+    env: { preview: { routes: [{ pattern: 'preview.example.com', custom_domain: true }] } },
+  }
+
+  test('declared domains are the custom_domain routes, with the named environment added', () => {
+    expect(declaredCustomDomains(wranglerConfig)).toEqual(['app.example.com'])
+    expect(declaredCustomDomains(wranglerConfig, 'preview')).toEqual([
+      'app.example.com',
+      'preview.example.com',
+    ])
+    expect(declaredCustomDomains({})).toEqual([])
+  })
+
+  test("only this worker's domains the config no longer names are stale", () => {
+    const live = [
+      { id: '1', hostname: 'App.Example.com', service: 'web' },
+      { id: '2', hostname: 'old.example.com', service: 'web' },
+      { id: '3', hostname: 'other.example.com', service: 'another-worker' },
+    ]
+    expect(undeclaredCustomDomains(['app.example.com'], live, 'web')).toEqual([live[1]])
+  })
+
+  test('it is off unless asked for', () => {
+    const parsed = cloudflareModule.configSchema.parse({ workdir: 'apps/web', accountId: 'acct' })
+    expect(parsed.pruneCustomDomains).toBe(false)
   })
 })

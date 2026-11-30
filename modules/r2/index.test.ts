@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from 'bun:test'
-import { r2Module } from './index'
+import { lifecycleBody, r2Module } from './index'
 
 /**
  * The r2 module had no test until 2026-09-02, which is how it kept a private
@@ -207,5 +207,57 @@ describe('apiToken', () => {
       )
     expect(error?.message).toContain('CLIENT_R2_TOKEN')
     expect(error?.message).not.toContain('CLOUDFLARE_API_TOKEN')
+  })
+})
+
+describe('lifecycle', () => {
+  test('days become maxAge seconds under the declared prefix, and an absent prefix is the whole bucket', () => {
+    expect(
+      lifecycleBody([
+        { id: 'tapes-90d', prefix: 'tapes/', deleteAfterDays: 90, enabled: true },
+        { id: 'all', deleteAfterDays: 1, enabled: false },
+      ]),
+    ).toEqual({
+      rules: [
+        {
+          id: 'tapes-90d',
+          enabled: true,
+          conditions: { prefix: 'tapes/' },
+          deleteObjectsTransition: { condition: { type: 'Age', maxAge: 7776000 } },
+        },
+        {
+          id: 'all',
+          enabled: false,
+          conditions: { prefix: '' },
+          deleteObjectsTransition: { condition: { type: 'Age', maxAge: 86400 } },
+        },
+      ],
+    })
+  })
+
+  test('declared rules are PUT whole on every apply; an absent key sends nothing', async () => {
+    const puts = (calls: RecordedCall[]) => calls.filter((c) => c.path.endsWith('/lifecycle'))
+
+    const untouched = installFetchStub({ buckets: ['proj-prod'] })
+    await r2Module.apply(config(), CTX)
+    expect(puts(untouched)).toHaveLength(0)
+
+    const declared = installFetchStub({ buckets: ['proj-prod'] })
+    await r2Module.apply(
+      config({ lifecycle: [{ id: 'old', prefix: 'tmp/', deleteAfterDays: 30 }] }),
+      CTX,
+    )
+    expect(puts(declared)).toEqual([
+      {
+        method: 'PUT',
+        path: '/client/v4/accounts/acct-1/r2/buckets/proj-prod/lifecycle',
+        body: lifecycleBody([{ id: 'old', prefix: 'tmp/', deleteAfterDays: 30, enabled: true }]),
+      },
+    ])
+
+    // No rules is a declaration too, and is sent.
+    const cleared = installFetchStub({ buckets: ['proj-prod'] })
+    await r2Module.apply(config({ lifecycle: [] }), CTX)
+    expect(puts(cleared)[0]?.body).toEqual({ rules: [] })
   })
 })

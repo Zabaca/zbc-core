@@ -230,3 +230,51 @@ describe('apiToken and zoneId from somewhere other than this file', () => {
     expect(seen).toHaveLength(0)
   })
 })
+
+describe('the zone by name', () => {
+  const NAMED = { accountId: 'acct-1', zone: 'example.com', domain: 'mail.example.com' }
+  const parse = (over: Record<string, unknown>) => cloudflareEmailModule.configSchema.parse(over)
+  const ctx = { secrets: { CLOUDFLARE_API_TOKEN: 'tok' }, imports: {}, projectRoot: '/tmp' }
+
+  test('exactly one of zone and zoneId', () => {
+    expect(() => parse({ ...NAMED, zoneId: 'zone-1' })).toThrow(/exactly one/)
+    expect(() => parse({ accountId: 'acct-1', domain: 'mail.example.com' })).toThrow(/exactly one/)
+    expect(() => parse(NAMED)).not.toThrow()
+  })
+
+  test('a name is looked up once, and the id it finds is the one every call uses', async () => {
+    const paths: string[] = []
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url = new URL(typeof input === 'string' ? input : input.toString())
+      paths.push(url.pathname + url.search)
+      if (url.pathname === '/client/v4/zones') {
+        return new Response(
+          JSON.stringify({
+            success: true,
+            errors: [],
+            result: [{ id: 'zone-found', name: 'example.com' }],
+          }),
+        )
+      }
+      return new Response(
+        JSON.stringify({ success: false, result: null, errors: [{ code: 10000, message: 'no' }] }),
+        { status: 403 },
+      )
+    }) as typeof fetch
+    await cloudflareEmailModule.apply(parse(NAMED), ctx as never).catch(() => undefined)
+    expect(paths[0]).toBe('/client/v4/zones?name=example.com')
+    expect(paths.filter((p) => p.startsWith('/client/v4/zones?'))).toHaveLength(1)
+    expect(paths[1]).toContain('/zones/zone-found/')
+  })
+
+  test('a name the account does not hold says so, and what else it could be', async () => {
+    globalThis.fetch = (async () =>
+      new Response(JSON.stringify({ success: true, errors: [], result: [] }))) as typeof fetch
+    const error = await cloudflareEmailModule.apply(parse(NAMED), ctx as never).then(
+      () => undefined,
+      (e: Error) => e,
+    )
+    expect(error?.message).toContain('Zone "example.com" not found')
+    expect(error?.message).toContain('Zone Read')
+  })
+})
