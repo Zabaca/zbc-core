@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
+import { createTestContext } from '../src/testing'
 import { cloudflareModule } from './cloudflare/index'
 import { cloudflareAccessModule } from './cloudflare-access/index'
 import { d1Module } from './d1/index'
@@ -217,6 +218,8 @@ const secrets = {
   FORMS_DATA_KEY: 'data-key-value',
   NORTHFIELD_FORMS_SEAL_KEY: 'seal-key-value',
   INBOX_VAPID_KEY: 'vapid-value',
+  // As the file reads once the door's `mint` has run and been committed.
+  NORTHFIELD_AGENT_DOOR_SECRET: 'door-secret-value',
 }
 const ctx = (imports: Record<string, unknown> = {}) => ({ secrets, imports, projectRoot: root })
 
@@ -249,7 +252,7 @@ const formsAccess = {
   sessionDuration: '24h',
 }
 
-/** A machine's door: no people, a token minted once and never rotated, no cookie. */
+/** A machine's door: no people, a token its `mint` action makes and whose secret that action stores, no cookie. */
 const agentAccess = {
   name: 'Northfield agent door',
   accountId: ACCOUNT,
@@ -258,8 +261,18 @@ const agentAccess = {
   domain: `${HOST}/api/agent`,
   emails: [],
   serviceTokenName: 'northfield agent',
-  rotate: false,
+  serviceTokenSecret: 'NORTHFIELD_AGENT_DOOR_SECRET',
   sessionDuration: '0s',
+}
+
+/** The door's token, minted as `zbc run <env> space-agent-access mint` does it, before the first apply. */
+async function mintAgentToken(): Promise<Record<string, string>> {
+  const actionCtx = createTestContext({ action: true, secrets: { ...secrets } })
+  await cloudflareAccessModule.actions!.mint!.run(
+    cloudflareAccessModule.configSchema.parse(agentAccess),
+    actionCtx,
+  )
+  return actionCtx.secretsStored
 }
 
 /** A guest path: no sign-in at the edge, the Worker authenticates every request. */
@@ -327,6 +340,7 @@ describe('an install kit’s shapes are accepted by zbc’s modules', () => {
     expect(access[0]!.sameSiteCookieAttribute).toBe('lax')
     expect(access[1]!.pathCookieAttribute).toBe(true)
     expect(access[2]!.serviceTokenName).toBe('northfield agent')
+    expect(access[2]!.serviceTokenSecret).toBe('NORTHFIELD_AGENT_DOOR_SECRET')
     expect(access[3]!.bypass).toBe(true)
     expect(access.map((c) => c.apiToken)).toEqual([
       DEPLOY_TOKEN,
@@ -350,6 +364,8 @@ describe('an install kit’s shapes are accepted by zbc’s modules', () => {
   test('applied in import order, it provisions everything and deploys the Worker last, wired', async () => {
     const a = account()
     installAccount(a)
+    // The door's token is an action's to make, and its secret is what the action stored.
+    expect(Object.keys(await mintAgentToken())).toEqual(['NORTHFIELD_AGENT_DOOR_SECRET'])
 
     // What the Worker imports, applied first, as `imports` orders them.
     const outputs: Record<string, Record<string, unknown>> = {}
@@ -472,6 +488,7 @@ describe('an install kit’s shapes are accepted by zbc’s modules', () => {
   test('the second apply of every provisioning instance creates nothing', async () => {
     const a = account()
     installAccount(a)
+    await mintAgentToken()
     const once = async () => {
       await r2Module.apply(r2Module.configSchema.parse(rawMail), ctx())
       await d1Module.apply(d1Module.configSchema.parse(formsDb), ctx())

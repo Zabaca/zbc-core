@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from 'bun:test'
+import { createTestContext } from '../../src/testing'
 import {
   type AccessPolicy,
   appBody,
@@ -349,6 +350,7 @@ describe('what the schema refuses before an apply can run', () => {
         ...base,
         emails: [],
         serviceTokenName: 'edge-worker',
+        serviceTokenSecret: 'DOOR_SECRET',
       }),
     ).not.toThrow()
     expect(() =>
@@ -393,6 +395,7 @@ describe('what the schema refuses before an apply can run', () => {
       name: 'ws',
       domain: 'ws.example.com',
       serviceTokenName: 'edge-worker',
+      serviceTokenSecret: 'DOOR_SECRET',
       apiToken: { from: 'token', output: 'tokenValue' },
     })
     expect(parsed.teamDomain).toBeUndefined()
@@ -410,16 +413,29 @@ describe('what the schema refuses before an apply can run', () => {
         name: 'ws',
         domain: 'ws.example.com',
         serviceTokenName: 'edge-worker',
+        serviceTokenSecret: 'DOOR_SECRET',
         orgName: 'Zabaca',
         apiToken: { from: 'token', output: 'tokenValue' },
       }),
     ).toThrow(/teamDomain/)
   })
 
-  test('rotate without a service token to rotate is refused', () => {
+  test('rotate: true is refused wherever it is written: rotating is an action now', () => {
     expect(() => cloudflareAccessModule.configSchema.parse({ ...base, rotate: true })).toThrow(
-      /serviceTokenName/,
+      /zbc run/,
     )
+    expect(() =>
+      cloudflareAccessModule.configSchema.parse({ ...base, rotate: false }),
+    ).not.toThrow()
+  })
+
+  test('a minted token must say where its secret is kept, and only a minted one may', () => {
+    expect(() =>
+      cloudflareAccessModule.configSchema.parse({ ...base, serviceTokenName: 'edge-worker' }),
+    ).toThrow(/serviceTokenSecret/)
+    expect(() =>
+      cloudflareAccessModule.configSchema.parse({ ...base, serviceTokenSecret: 'DOOR_SECRET' }),
+    ).toThrow(/serviceTokenName/)
   })
 
   test('addresses are normalized and de-duplicated, so a diff is about people', () => {
@@ -769,7 +785,11 @@ afterEach(() => {
   globalThis.fetch = realFetch
 })
 
-const ctx = { secrets: {}, imports: { tok: { tokenValue: 'api-token' } }, projectRoot: '/tmp' }
+const ctx = {
+  secrets: { DOOR_SECRET: 'held-secret' },
+  imports: { tok: { tokenValue: 'api-token' } },
+  projectRoot: '/tmp',
+}
 const apply = (over: Record<string, unknown> = {}, context: unknown = ctx) =>
   cloudflareAccessModule.apply(
     cloudflareAccessModule.configSchema.parse({
@@ -782,6 +802,32 @@ const apply = (over: Record<string, unknown> = {}, context: unknown = ctx) =>
     }) as never,
     context as never,
   )
+
+const parse = (over: Record<string, unknown> = {}) =>
+  cloudflareAccessModule.configSchema.parse({
+    accountId: ACCOUNT,
+    apiToken: { from: 'tok', output: 'tokenValue' },
+    name: 'Admin',
+    domain: 'app.example.com/admin',
+    emails: ['james@zabaca.com'],
+    ...over,
+  }) as never
+
+/** Run one of the module's actions as `zbc run` would: a context that may store. */
+async function act(
+  name: 'mint' | 'rotate',
+  over: Record<string, unknown> = {},
+  opts: { imports?: Record<string, unknown>; secrets?: Record<string, string> } = {},
+) {
+  const actionCtx = createTestContext({
+    action: true,
+    secrets: opts.secrets ?? {},
+    imports: { ...ctx.imports, ...opts.imports },
+  })
+  await cloudflareAccessModule.actions![name]!.run(parse(over), actionCtx)
+  return actionCtx
+}
+const mint = (over: Record<string, unknown> = {}) => act('mint', over)
 
 /**
  * THE SHAPE THIS MODULE REPLACES, pinned so the promotion cannot become a
@@ -800,21 +846,23 @@ describe('the machine-only shape the vendored module could express', () => {
     domain: 'ws.cedarpad.com',
     emails: [],
     serviceTokenName: 'cedarpad-edge-worker',
+    serviceTokenSecret: 'DOOR_SECRET',
     sessionDuration: '0s',
   }
 
   test('one Service Auth policy, the minted token, no cookie and no people', async () => {
     const world = emptyWorld()
     installFetch(world)
+    await mint(machine)
     const out = await apply(machine)
 
     expect(world.tokens).toHaveLength(1)
     expect(world.tokens[0]!.name).toBe('cedarpad-edge-worker')
     expect(out.clientId).toBe('cid.access')
-    expect(out.clientSecret).toBe('SECRET-1')
-    expect(out.created).toBe(true)
+    expect(out).not.toHaveProperty('clientSecret')
+    expect(out.created).toBe(false)
 
-    // Exactly one policy, and it admits the token that was just minted.
+    // Exactly one policy, and it admits the token the action minted.
     expect(world.policies).toHaveLength(1)
     expect(world.policies[0]).toMatchObject({
       name: 'cedarpad-edge-worker service token',
@@ -845,32 +893,21 @@ describe('the machine-only shape the vendored module could express', () => {
     // take that consumer down until it was redeployed.
     const world = emptyWorld()
     installFetch(world)
+    await mint(machine)
     await apply(machine)
     const out = await apply(machine)
 
     expect(world.rotations).toBe(0)
-    expect(out.created).toBe(false)
-    expect(out.clientSecret).toBe('') // nothing to capture; the live one is unchanged
     expect(world.tokens).toHaveLength(1)
     expect(world.apps).toHaveLength(1)
     expect(world.policies).toHaveLength(1)
     expect(out.changed).toBe(false)
   })
 
-  test('rotate: true mints a new secret, deliberately', async () => {
-    const world = emptyWorld()
-    installFetch(world)
-    await apply(machine)
-    const out = await apply({ ...machine, rotate: true })
-
-    expect(world.rotations).toBe(1)
-    expect(out.clientSecret).toBe('SECRET-2')
-    expect(out.changed).toBe(true)
-  })
-
   test('a changed domain updates the app in place rather than making a second one', async () => {
     const world = emptyWorld()
     installFetch(world)
+    await mint(machine)
     await apply(machine)
     const out = await apply({ ...machine, domain: 'ws2.cedarpad.com' })
 
@@ -889,6 +926,7 @@ describe('the machine-only shape the vendored module could express', () => {
     // the vendored rule.
     const world = emptyWorld()
     installFetch(world)
+    await mint(machine)
     await apply(machine)
     const out = await apply({ ...machine, name: 'cedarpad workspace' })
 
@@ -903,6 +941,7 @@ describe('the machine-only shape the vendored module could express', () => {
     // into looking broken.
     const world = emptyWorld()
     installFetch(world)
+    await mint(machine)
     const out = await apply(machine)
     expect(out.teamDomain).toBe('')
     expect(
@@ -911,16 +950,168 @@ describe('the machine-only shape the vendored module could express', () => {
   })
 })
 
+/**
+ * ADR-0023: Cloudflare shows a service token's secret once. `apply` used to
+ * create the token and print the pair; six consumers caught it from the log,
+ * from `--json` or by hand. Minting and rotating are actions now, which store
+ * the secret, and an apply neither creates the token nor sees its secret.
+ */
+describe('the service token is minted and rotated by actions, and its secret is stored', () => {
+  const door = {
+    emails: [],
+    serviceTokenName: 'northfield-door',
+    serviceTokenSecret: 'DOOR_SECRET',
+    sessionDuration: '0s',
+  }
+  /** Everything printed while `run` runs. */
+  async function printed(run: () => Promise<unknown>): Promise<string> {
+    const lines: string[] = []
+    const real = console.log
+    console.log = (...args: unknown[]) => void lines.push(args.join(' '))
+    try {
+      await run()
+    } finally {
+      console.log = real
+    }
+    return lines.join('\n')
+  }
+
+  test('mint creates the token and stores its secret under the declared key, printing neither', async () => {
+    const world = emptyWorld()
+    installFetch(world)
+    let stored: Record<string, string> = {}
+    const out = await printed(async () => {
+      stored = (await mint(door)).secretsStored
+    })
+
+    expect(world.tokens.map((t) => t.name)).toEqual(['northfield-door'])
+    expect(stored).toEqual({ DOOR_SECRET: 'SECRET-1' })
+    expect(out).not.toContain('SECRET-1')
+    expect(out).toContain('DOOR_SECRET')
+    // The action makes the token and nothing else: the application is apply's.
+    expect(world.apps).toEqual([])
+    expect(world.policies).toEqual([])
+  })
+
+  test('an apply before the mint creates nothing and says which action to run', async () => {
+    const world = emptyWorld()
+    installFetch(world)
+    const error = await apply(door).then(
+      () => undefined,
+      (e: Error) => e,
+    )
+    expect(error?.message).toContain('northfield-door')
+    expect(error?.message).toContain('mint')
+    expect(world.tokens).toEqual([])
+    expect(
+      world.calls.filter((c) => c.method === 'POST' && c.url.endsWith('/service_tokens')),
+    ).toEqual([])
+  })
+
+  test('an apply with the key missing from secrets.yaml fails before any call, naming the key', async () => {
+    const world = emptyWorld()
+    installFetch(world)
+    const error = await apply(door, { ...ctx, secrets: {} }).then(
+      () => undefined,
+      (e: Error) => e,
+    )
+    expect(error?.message).toContain('DOOR_SECRET')
+    expect(error?.message).toContain('serviceTokenSecret')
+    expect(world.calls).toEqual([])
+  })
+
+  test('an apply prints no secret', async () => {
+    const world = emptyWorld()
+    installFetch(world)
+    await mint(door)
+    const out = await printed(() => apply(door))
+    expect(out).not.toContain('SECRET-1')
+    expect(out).not.toContain('held-secret')
+    expect(out).not.toContain('CF_ACCESS_CLIENT_SECRET')
+  })
+
+  test('mint refuses a token that already exists: its secret cannot be read again', async () => {
+    const world = emptyWorld()
+    installFetch(world)
+    await mint(door)
+    const error = await mint(door).then(
+      () => undefined,
+      (e: Error) => e,
+    )
+    expect(error?.message).toContain('already exists')
+    expect(error?.message).toContain('rotate')
+    expect(world.tokens).toHaveLength(1)
+  })
+
+  test('rotate replaces the secret and stores the new one, and is marked irreversible', async () => {
+    const world = emptyWorld()
+    installFetch(world)
+    await mint(door)
+    const actionCtx = await act('rotate', door)
+
+    expect(world.rotations).toBe(1)
+    expect(actionCtx.secretsStored).toEqual({ DOOR_SECRET: 'SECRET-2' })
+    expect(cloudflareAccessModule.actions!.rotate!.irreversible).toBe(true)
+    expect(cloudflareAccessModule.actions!.mint!.irreversible).not.toBe(true)
+  })
+
+  test('rotate with no token to rotate says to mint', async () => {
+    const world = emptyWorld()
+    installFetch(world)
+    const error = await act('rotate', door).then(
+      () => undefined,
+      (e: Error) => e,
+    )
+    expect(error?.message).toContain('mint')
+    expect(world.rotations).toBe(0)
+  })
+
+  test('an instance that mints no token has nothing for either action to do', async () => {
+    installFetch(emptyWorld())
+    for (const name of ['mint', 'rotate'] as const) {
+      const error = await act(name).then(
+        () => undefined,
+        (e: Error) => e,
+      )
+      expect(error?.message).toContain('mints no service token')
+    }
+  })
+
+  test('a secret that could not be stored is said to be lost, with what to run next', async () => {
+    const world = emptyWorld()
+    installFetch(world)
+    const failing = {
+      ...createTestContext({ imports: ctx.imports }),
+      storeSecret: async () => {
+        throw new Error('sops set failed')
+      },
+    }
+    const error = await cloudflareAccessModule
+      .actions!.mint!.run(parse(door), failing as never)
+      .then(
+        () => undefined,
+        (e: Error) => e,
+      )
+    expect(error?.message).toContain('sops set failed')
+    expect(error?.message).toContain('will not show that secret again')
+    expect(error?.message).toContain('rotate')
+    expect(error?.message).not.toContain('SECRET-1')
+  })
+})
+
 describe('both shapes at once, which is what makes this one module', () => {
   test('people and a machine get separate policies with separate decisions', async () => {
     const world = emptyWorld()
     installFetch(world)
-    const out = await apply({
+    const both = {
       teamDomain: 'zabaca.cloudflareaccess.com',
       emails: ['james@zabaca.com'],
       serviceTokenName: 'agent-lab-cli',
+      serviceTokenSecret: 'DOOR_SECRET',
       serviceTokenPolicyName: 'the CLI',
-    })
+    }
+    await mint(both)
+    const out = await apply(both)
 
     expect(world.policies).toHaveLength(2)
     const [people, cli] = world.policies
@@ -941,10 +1132,12 @@ describe('both shapes at once, which is what makes this one module', () => {
   test('a referenced token and a minted one both reach the same policy', async () => {
     const world = emptyWorld()
     installFetch(world)
+    await mint({ emails: [], serviceTokenName: 'minted-here', serviceTokenSecret: 'DOOR_SECRET' })
     const out = await apply(
       {
         emails: [],
         serviceTokenName: 'minted-here',
+        serviceTokenSecret: 'DOOR_SECRET',
         serviceTokens: [{ from: 'other', output: 'tokenId' }],
       },
       { ...ctx, imports: { ...ctx.imports, other: { tokenId: 'svc-elsewhere' } } },
@@ -1702,7 +1895,7 @@ describe('bypass: an application that asks nobody to sign in', () => {
     for (const extra of [
       { emails: ['tessa@northfield.example'] },
       { serviceTokens: [{ from: 'tok', output: 'tokenId' }] },
-      { serviceTokenName: 'guest door' },
+      { serviceTokenName: 'guest door', serviceTokenSecret: 'DOOR_SECRET' },
     ]) {
       expect(() =>
         cloudflareAccessModule.configSchema.parse({ ...base, bypass: true, ...extra }),
@@ -1820,10 +2013,14 @@ describe('the audience tag', () => {
     expect(() => assertAudience(undefined, 'app.northfield.example')).not.toThrow()
   })
 
-  test('apply refuses a malformed audience before minting a token or writing a policy', async () => {
+  test('apply refuses a malformed audience before writing a policy', async () => {
     const world = emptyWorld({ apps: [liveApp('not-an-audience') as World['apps'][number]] })
     installFetch(world)
-    const error = await apply({ emails: [], serviceTokenName: 'northfield agent' }).then(
+    const error = await apply({
+      emails: [],
+      serviceTokenName: 'northfield agent',
+      serviceTokenSecret: 'DOOR_SECRET',
+    }).then(
       () => undefined,
       (e: Error) => e,
     )
