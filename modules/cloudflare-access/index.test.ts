@@ -1041,6 +1041,47 @@ describe('the service token is minted and rotated by actions, and its secret is 
     expect(world.policies).toEqual([])
   })
 
+  test('a key for the client id gets the id beside the secret, from mint and from rotate', async () => {
+    const pair = { ...door, serviceTokenClientId: 'DOOR_CLIENT_ID' }
+    const world = emptyWorld()
+    installFetch(world)
+
+    expect((await mint(pair)).secretsStored).toEqual({
+      DOOR_SECRET: 'SECRET-1',
+      DOOR_CLIENT_ID: 'cid.access',
+    })
+    // The id does not change on rotate; storing it again repairs a file that lost it.
+    const rotated = (await act('rotate', pair)).secretsStored
+    expect(rotated.DOOR_CLIENT_ID).toBe('cid.access')
+    expect(Object.keys(rotated).toSorted()).toEqual(['DOOR_CLIENT_ID', 'DOOR_SECRET'])
+
+    // Another environment's secret takes its id with it.
+    const forHost = { ...pair, serviceTokenSecret: { environment: 'host', key: 'DOOR_SECRET' } }
+    installFetch(emptyWorld())
+    expect(Object.keys((await mint(forHost)).secretsStored).toSorted()).toEqual([
+      'host/DOOR_CLIENT_ID',
+      'host/DOOR_SECRET',
+    ])
+
+    // The apply reads the secret and not the id.
+    const applied = createTestContext({
+      secrets: { DOOR_SECRET: 'SECRET-1' },
+      imports: ctx.imports,
+    })
+    installFetch(world)
+    await apply(pair, applied)
+    expect(applied.secretsRead).not.toContain('DOOR_CLIENT_ID')
+
+    // With no secret stored there is nothing for the id to sit beside.
+    expect(() =>
+      parse({
+        serviceTokenName: 'northfield-door',
+        serviceTokenHeldElsewhere: true,
+        serviceTokenClientId: 'X',
+      }),
+    ).toThrow(/stores none/)
+  })
+
   test('an apply before the mint creates nothing and says which action to run', async () => {
     const world = emptyWorld()
     installFetch(world)

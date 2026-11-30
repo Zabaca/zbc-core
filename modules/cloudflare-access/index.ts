@@ -96,6 +96,12 @@ import { cf } from '../cloudflare-api'
 // environments uses: `serviceTokenSecret: { environment, key }`. `mint` and
 // `rotate` work and store into that environment's file; the apply reads none.
 //
+// A caller sends two headers, and the client id is the other one. A Worker
+// this environment deploys reads it from the `clientId` output; a script, a
+// laptop or another environment's Worker has no apply to read it from, so
+// `serviceTokenClientId` names a key and `mint` and `rotate` store the id
+// there, in the same file as the secret.
+//
 // There is deliberately no `destroy`. Destroying an Access application does not
 // tidy anything up, it takes the lock off the door.
 
@@ -252,6 +258,13 @@ const configSchema = z
         z.object({ environment: z.string().min(1), key: z.string().min(1) }).strict(),
       ])
       .optional(),
+    /**
+     * A key for the client id of `serviceTokenName`, stored by `mint` and
+     * `rotate` in the same secrets.yaml as the secret, for a caller that is
+     * not an apply and so cannot read the `clientId` output. The id is not a
+     * secret and does not change on rotate; the apply does not read it.
+     */
+    serviceTokenClientId: z.string().min(1).optional(),
     /**
      * The token named by `serviceTokenName` is somebody else's: minted, kept
      * and rotated in another repository or environment, and only admitted
@@ -451,6 +464,16 @@ const configSchema = z
         message:
           'serviceTokenHeldElsewhere is about the token serviceTokenName names, and this ' +
           'instance names none: set serviceTokenName, or remove the key.',
+      })
+    }
+
+    if (config.serviceTokenClientId !== undefined && config.serviceTokenSecret === undefined) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['serviceTokenClientId'],
+        message:
+          "serviceTokenClientId is stored beside the token's secret by mint and rotate, and this " +
+          'instance stores none: set serviceTokenSecret, or remove the key.',
       })
     }
 
@@ -1063,9 +1086,12 @@ function mintedToken(config: {
   serviceTokenName?: string
   serviceTokenSecret?: string | { environment: string; key: string }
   serviceTokenHeldElsewhere?: true
+  serviceTokenClientId?: string
 }): {
   name: string
   secretKey: string
+  /** Where the client id is stored too, when the config names a key for it. */
+  clientIdKey?: string
   /** Set when the secret is another environment's. */
   environment?: string
   /** `KEY`, or `KEY in the <environment> environment`, for messages. */
@@ -1088,6 +1114,7 @@ function mintedToken(config: {
     return {
       name: config.serviceTokenName,
       secretKey: config.serviceTokenSecret,
+      clientIdKey: config.serviceTokenClientId,
       place: config.serviceTokenSecret,
     }
   }
@@ -1095,6 +1122,7 @@ function mintedToken(config: {
   return {
     name: config.serviceTokenName,
     secretKey: key,
+    clientIdKey: config.serviceTokenClientId,
     environment,
     place: `${key} in the ${environment} environment`,
   }
@@ -1127,6 +1155,32 @@ async function storeShownOnce(
       `Service token "${tokenName}" has a new secret and storing it under ${secretKey} failed: ` +
         `${(err as Error).message}\n  Cloudflare will not show that secret again. Fix what stopped ` +
         'the write, then run the rotate action (with --yes) to mint one that can be stored.',
+      { cause: err },
+    )
+  }
+}
+
+/**
+ * Store the client id beside the secret, when the config names a key for it.
+ *
+ * It runs after the secret is safe, and a failure here loses nothing: the id
+ * is not a secret and Cloudflare shows it again, so the error carries it.
+ */
+async function storeClientId(
+  ctx: ApplyContext,
+  clientIdKey: string | undefined,
+  clientId: string,
+  tokenName: string,
+  environment?: string,
+): Promise<void> {
+  if (clientIdKey === undefined) return
+  try {
+    await ctx.storeSecret(clientIdKey, clientId, environment ? { environment } : undefined)
+  } catch (err) {
+    throw new Error(
+      `The secret of service token "${tokenName}" is stored, and storing its client id under ` +
+        `${clientIdKey} failed: ${(err as Error).message}\n  The id is ${clientId}: it is not a ` +
+        'secret, so put it under that key by hand. Nothing needs to be rotated.',
       { cause: err },
     )
   }
@@ -1599,7 +1653,7 @@ export const cloudflareAccessModule = defineModule({
       description:
         'Create the service token named by serviceTokenName and store its client secret under serviceTokenSecret',
       async run(config, ctx) {
-        const { name, secretKey, environment, place } = mintedToken(config)
+        const { name, secretKey, clientIdKey, environment, place } = mintedToken(config)
         const token = resolveAccessToken(config.apiToken, ctx)
         const account = `/accounts/${config.accountId}`
         const existing = await findServiceToken(token, account, name)
@@ -1615,8 +1669,12 @@ export const cloudflareAccessModule = defineModule({
           duration: '8760h', // one year; Cloudflare's max, and expiry here is an outage
         })
         await storeShownOnce(ctx, secretKey, svc.client_secret ?? '', name, environment)
+        await storeClientId(ctx, clientIdKey, svc.client_id, name, environment)
         console.log(`  Created service token "${name}" (${svc.id}), client id ${svc.client_id}`)
-        console.log(`  Its secret is under ${place}. Apply this instance to admit the token.`)
+        console.log(
+          `  Its secret is under ${place}${clientIdKey ? `, its client id under ${clientIdKey} beside it` : ''}. ` +
+            'Apply this instance to admit the token.',
+        )
       },
     },
     rotate: {
@@ -1624,7 +1682,7 @@ export const cloudflareAccessModule = defineModule({
         "Replace the service token's client secret and store the new one; the old secret stops working at once",
       irreversible: true,
       async run(config, ctx) {
-        const { name, secretKey, environment, place } = mintedToken(config)
+        const { name, secretKey, clientIdKey, environment, place } = mintedToken(config)
         const token = resolveAccessToken(config.apiToken, ctx)
         const account = `/accounts/${config.accountId}`
         const svc = await findServiceToken(token, account, name)
@@ -1639,6 +1697,7 @@ export const cloudflareAccessModule = defineModule({
           `${account}/access/service_tokens/${svc.id}/rotate`,
         )
         await storeShownOnce(ctx, secretKey, fresh.client_secret ?? '', name, environment)
+        await storeClientId(ctx, clientIdKey, svc.client_id, name, environment)
         console.log(`  ROTATED service token "${name}" (${svc.id}): the old secret is dead`)
         console.log(`  The new one is under ${place}. Whatever holds the old secret needs it now.`)
       },
