@@ -9,7 +9,7 @@ import {
 } from '../cloudflare-token'
 
 /**
- * cloudflare-stored-token — a Cloudflare API token minted ONCE and kept in
+ * cloudflare-stored-token: a Cloudflare API token minted ONCE and kept in
  * secrets.yaml, for a holder that is not an apply.
  *
  * `cloudflare-token` rolls its value on every apply and keeps none of them,

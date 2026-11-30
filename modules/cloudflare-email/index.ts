@@ -12,12 +12,12 @@ import {
 } from '../cloudflare-api'
 
 /**
- * cloudflare-email — provisions Cloudflare Email Service (public beta) for a
+ * cloudflare-email: provisions Cloudflare Email Service (public beta) for a
  * domain: outbound sending (SPF/DKIM/DMARC/bounce-MX auto-provisioned) and/or
  * inbound routing (literal rules + catch-all → forward / worker / drop).
  *
  * Unlike the `cloudflare` module (which shells out to wrangler), this module
- * calls the Cloudflare REST API directly — wrangler has no surface for Email
+ * calls the Cloudflare REST API directly: wrangler has no surface for Email
  * Routing / Email Sending onboarding. Same turso-style shape: token from
  * ctx.secret, idempotent list→create everywhere, console.log progress.
  *
@@ -29,15 +29,15 @@ import {
  *   Edit on the account (10000 "Authentication error" = missing scope).
  * - `forward` targets must be verified destination addresses; verification is
  *   a manual email click. apply creates the address (which sends the email)
- *   and fails with instructions — click the link, re-run apply.
+ *   and fails with instructions: click the link, re-run apply.
  * - Outbound cap 5 MiB per message; rate limits are unpublished. Pilot before
  *   pointing high-volume projects at it.
  * - Sending onboarding adds an SPF record; if the (sub)domain already has one,
- *   merge them manually — two SPF records break SPF evaluation entirely.
+ *   merge them manually: two SPF records break SPF evaluation entirely.
  */
 
 /**
- * Named per-code guidance for this module's calls — the one genuinely
+ * Named per-code guidance for this module's calls, the one genuinely
  * per-module part of a Cloudflare failure, and the reason `CfOptions.hints`
  * exists. Everything else about the envelope (the base URL, the error shapes,
  * the non-JSON guard, the typed throw) is `../cloudflare-api`'s.
@@ -46,28 +46,28 @@ const optsFor = (source: ApiTokenSource | undefined): CfOptions => ({
   hints: {
     10000: tokenScopeHint(
       source,
-      'a scope — it needs: ' +
+      'a scope; it needs: ' +
         'Zone → Email Routing Rules: Edit, Zone → Zone Settings: Edit (the routing ' +
         'enable/settings/DNS endpoints live under generic Zone Settings), Zone → DNS: Edit, ' +
         'Account → Email Sending: Edit, Account → Email Routing Addresses: Edit',
     ),
     10105:
       `failed: the account is not entitled to Email Sending (10105). ` +
-      `Email Sending requires a Workers Paid plan — upgrade the account, then re-run zbc apply.`,
+      `Email Sending requires a Workers Paid plan; upgrade the account, then re-run zbc apply.`,
   },
 })
 
 /**
  * A worker name: either a literal script name, or a `{ from, output }`
  * reference into an imported instance's outputs (e.g. the cloudflare module
- * emits `workerName`). References make the coupling refactor-safe — a rename
+ * emits `workerName`). References make the coupling refactor-safe: a rename
  * in wrangler.jsonc flows through automatically, and a typo'd instance or
  * output is a hard error at apply time instead of a dangling routing rule.
  */
 const workerRefSchema = z.union([
   z.string(),
   z.object({
-    /** Instance name — must be listed in this instance's `imports`. */
+    /** Instance name; must be listed in this instance's `imports`. */
     from: z.string(),
     /** Which output of that instance holds the worker name. */
     output: z.string(),
@@ -84,7 +84,7 @@ function resolveWorkerName(ref: WorkerRef, ctx: ApplyContext, fieldName: string)
 
 /** A routing rule action target. */
 const addressSchema = z.object({
-  /** Local part only — the domain comes from config.domain. */
+  /** Local part only; the domain comes from config.domain. */
   localPart: z.string(),
   action: z.enum(['forward', 'worker']),
   /** forward: a verified destination address (email). */
@@ -136,7 +136,7 @@ function ruleAction(
 /**
  * Ensure a forward destination exists and is verified. Creating an address
  * triggers Cloudflare's verification email; verification itself is a manual
- * click we cannot automate — so fail with instructions and let the operator
+ * click we cannot automate, so fail with instructions and let the operator
  * re-run apply.
  */
 async function ensureDestinationVerified(
@@ -156,11 +156,11 @@ async function ensureDestinationVerified(
   if (existing?.verified) return
   if (!existing) {
     await cf(token, 'POST', `/accounts/${accountId}/email/routing/addresses`, { email }, OPTS)
-    console.log(`  Created destination address ${email} — verification email sent`)
+    console.log(`  Created destination address ${email}; verification email sent`)
   }
   throw new Error(
     `Destination address ${email} is not verified yet. Cloudflare has emailed it a ` +
-      `verification link — click it, then re-run zbc apply.`,
+      `verification link; click it, then re-run zbc apply.`,
   )
 }
 
@@ -169,7 +169,7 @@ const UNREPORTED = 'unreported'
 
 /** One record as the Sending API returned it, plus how it should be labelled. */
 export interface SendingDnsReading {
-  /** `MX cf-bounce.example.com` — what a warning prints. */
+  /** `MX cf-bounce.example.com`: what a warning prints. */
   key: string
   /** The status Cloudflare reported, or `null` when it reported none. */
   status: string | null
@@ -178,7 +178,7 @@ export interface SendingDnsReading {
 /**
  * Read one Sending DNS record.
  *
- * The API is beta and its field names have moved, so this reads defensively —
+ * The API is beta and its field names have moved, so this reads defensively,
  * but the defensiveness stops at the LABEL. `type` and `name` fall back to
  * placeholders because a wrong guess there only mislabels a line. `status` does
  * not fall back at all: it returns `null` when the API carried none, because the
@@ -186,7 +186,7 @@ export interface SendingDnsReading {
  * active|verified|locked, failed, and printed as `Sending DNS pending`.
  *
  * That turned "I could not find the field" into a claim about the customer's
- * DNS. On one zone it fired on all four records — MX, SPF, DKIM, DMARC — every
+ * DNS. On one zone it fired on all four records (MX, SPF, DKIM, DMARC) every
  * apply, while every record resolved correctly and the domain published
  * `p=reject`, under which unaligned mail is refused rather than delivered. Mail
  * was flowing the whole time. Absence and failure are different answers and only
@@ -231,7 +231,7 @@ function zoneIdFor(
 export const cloudflareEmailModule = defineModule({
   name: 'cloudflare-email',
   configSchema: z.object({
-    /** Cloudflare account id (dashboard URL — not a secret). */
+    /** Cloudflare account id (dashboard URL, not a secret). */
     accountId: z.string(),
     /** Where the token comes from when it is not CLOUDFLARE_API_TOKEN; see `apiTokenSchema`. */
     apiToken: apiTokenSchema.optional(),
@@ -241,7 +241,7 @@ export const cloudflareEmailModule = defineModule({
      * so a zone this environment creates is not pasted back in by hand.
      */
     zoneId: z.union([z.string(), z.object({ from: z.string(), output: z.string() })]),
-    /** Email domain — the zone apex or a subdomain of it (e.g. mail.cedarpad.com). */
+    /** Email domain: the zone apex or a subdomain of it (e.g. mail.cedarpad.com). */
     domain: z.string(),
     /** Onboard the domain for outbound sending (SPF/DKIM/DMARC/bounce-MX). */
     enableSending: z.boolean().default(true),
@@ -319,8 +319,8 @@ export const cloudflareEmailModule = defineModule({
         if (verdict.unreported.length > 0) {
           // Said once, and not as a warning: the records may be perfectly fine.
           console.log(
-            `  Sending DNS: the API reported no status for ${verdict.unreported.length} record(s) ` +
-              `— not a claim about the zone; check them with dig if in doubt`,
+            `  Sending DNS: the API reported no status for ${verdict.unreported.length} record(s)` +
+              `, not a claim about the zone; check them with dig if in doubt`,
           )
         }
       } catch (err) {
@@ -391,7 +391,7 @@ export const cloudflareEmailModule = defineModule({
           )
         }
       } catch {
-        // status endpoint variance — non-fatal
+        // status endpoint variance: non-fatal
       }
 
       // Pre-verify every forward destination before touching rules.
@@ -460,7 +460,7 @@ export const cloudflareEmailModule = defineModule({
     )
     if (pending.length > 0) {
       console.log(
-        `  ⚠ ${pending.length} DNS record(s) not yet verified — mail may not flow until they are:`,
+        `  ⚠ ${pending.length} DNS record(s) not yet verified; mail may not flow until they are:`,
       )
       for (const [k, s] of pending) console.log(`      ${k}: ${s}`)
     }
@@ -480,7 +480,7 @@ export const cloudflareEmailModule = defineModule({
     const { domain } = config
     const zoneId = zoneIdFor(config.zoneId, ctx)
 
-    console.log(`  ⚠ DESTROYING email config for ${domain} — mail for this domain WILL STOP.`)
+    console.log(`  ⚠ DESTROYING email config for ${domain}: mail for this domain WILL STOP.`)
 
     // Remove managed rules (only ones this module named).
     try {

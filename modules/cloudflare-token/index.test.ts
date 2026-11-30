@@ -8,8 +8,8 @@ import { cloudflareTokenModule, deriveS3Credentials } from './index'
  * that implements the Cloudflare account-owned-token endpoints from declarative
  * per-test state (permission groups, existing tokens, zones). Every HTTP call is
  * recorded, so tests assert on what actually reached the API: resolved
- * permission-group ids, resource scoping, roll-on-converge, and — for the
- * fail-fast contract — that a bad reference never mutates anything.
+ * permission-group ids, resource scoping, roll-on-converge, and, for the
+ * fail-fast contract, that a bad reference never mutates anything.
  */
 
 interface RecordedCall {
@@ -76,7 +76,7 @@ function installFetchStub(state: StubState): { calls: RecordedCall[] } {
       return respond(envelope({ id: path.split('/').pop() }))
     }
     // The readiness probe's endpoints. An account with none of a resource
-    // answers 200 with an empty list, which is a pass — the probe asks whether
+    // answers 200 with an empty list, which is a pass: the probe asks whether
     // the token may look, not whether there is anything to see.
     if (method === 'GET' && path.endsWith('/tokens/verify')) {
       return respond(envelope({ status: 'active' }))
@@ -141,7 +141,7 @@ const byMethod = (calls: RecordedCall[], method: string, urlPart: string) =>
 // ── a permission name that denotes two groups ───────────────────────────────
 //
 // Cloudflare publishes several permission names TWICE, once account-scoped and
-// once zone-scoped — "Access: Apps and Policies Write" is one. A resolver that
+// once zone-scoped; "Access: Apps and Policies Write" is one. A resolver that
 // takes the first match by name silently picks whichever the API happened to
 // order first, so a token can end up holding the permission at the wrong
 // resource level: granted on every zone, absent at the account. The dashboard
@@ -151,7 +151,7 @@ const byMethod = (calls: RecordedCall[], method: string, urlPart: string) =>
 // Measured on a live account on 2026-08-19: a token minted by the `find`
 // version could read `/access/service_tokens` and could not create an app,
 // while the same declaration applied from a checkout carrying the fix worked.
-// Two repos, one account, one token id — the only difference was this line.
+// Two repos, one account, one token id: the only difference was this line.
 const DUAL_SCOPE_GROUPS = [
   ...GROUPS,
   {
@@ -219,7 +219,7 @@ describe('a permission name that denotes two groups', () => {
   })
 })
 
-describe('cloudflare-token apply — create path', () => {
+describe('cloudflare-token apply: create path', () => {
   test('no existing token → POST with resolved permission-group ids + account resource', async () => {
     const { result, error, calls } = await runApply({
       state: { createdValue: 'v-created' },
@@ -242,7 +242,7 @@ describe('cloudflare-token apply — create path', () => {
     expect(body.policies[0].resources).toEqual({ 'com.cloudflare.api.account.acct-1': '*' })
     expect(result?.tokenId).toBe('tok-new')
     expect(result?.tokenValue).toBe('v-created')
-    // No roll on the create path — the create response already returned the value.
+    // No roll on the create path: the create response already returned the value.
     expect(byMethod(calls, 'PUT', '/value')).toHaveLength(0)
   })
 
@@ -262,7 +262,7 @@ describe('cloudflare-token apply — create path', () => {
   })
 })
 
-describe('cloudflare-token apply — converge path', () => {
+describe('cloudflare-token apply: converge path', () => {
   test('existing token → PUT policies then roll value; rolled value in outputs', async () => {
     const { result, error, calls } = await runApply({
       state: {
@@ -280,7 +280,7 @@ describe('cloudflare-token apply — converge path', () => {
     expect(result?.tokenValue).toBe('v-rolled')
   })
 
-  test('a different token with another name does not converge — creates fresh', async () => {
+  test('a different token with another name does not converge: creates fresh', async () => {
     const { calls } = await runApply({
       state: { existingTokens: [{ id: 'tok-9', name: 'unrelated' }] },
     })
@@ -288,7 +288,7 @@ describe('cloudflare-token apply — converge path', () => {
   })
 })
 
-describe('cloudflare-token apply — zone scoping', () => {
+describe('cloudflare-token apply: zone scoping', () => {
   test('zone-scoped permission + zones → zone ids resolved, zone resources on own policy', async () => {
     const { error, calls } = await runApply({
       config: { permissions: ['Workers Scripts Write', 'DNS Write'], zones: ['cedarpad.com'] },
@@ -407,7 +407,7 @@ describe('cloudflare-token apply — zone scoping', () => {
   })
 })
 
-describe('cloudflare-token apply — hard errors are fail-fast', () => {
+describe('cloudflare-token apply: hard errors are fail-fast', () => {
   test('missing root secret → throws, zero HTTP calls', async () => {
     const stub = installFetchStub({ permissionGroups: GROUPS })
     const config = cloudflareTokenModule.configSchema.parse({
@@ -511,7 +511,7 @@ describe('deriveS3Credentials', () => {
 // ── the failure shape the private copy could not read ───────────────────────
 //
 // This module carried its own `cf` until 2026-09-02, and it typed `errors` as
-// `Array<{message: string}>` — the exact claim `../cloudflare-api`'s header
+// `Array<{message: string}>`, the exact claim `../cloudflare-api`'s header
 // documents as false. A `{code, error}` failure mapped to `[undefined]`, joined
 // to the empty string, fell through `||`, and reached the operator as a bare
 // `HTTP 403`: the one fact in the response was the one field never read.
@@ -541,12 +541,12 @@ describe('a failure in the undocumented shape', () => {
 // ── naming the root credential ──────────────────────────────────────────────
 //
 // The root secret's NAME was a constant, which is fine until one repo has to
-// mint tokens in two Cloudflare accounts — the consumer's own and a client's.
+// mint tokens in two Cloudflare accounts: the consumer's own and a client's.
 // Both roots then live in the same secrets.yaml under different keys, and there
 // was nowhere to say which one an instance mints from. `rootTokenSecret` is that
 // place; its default keeps every existing instance on CLOUDFLARE_ROOT_TOKEN.
 
-describe('rootTokenSecret — which root credential an instance mints from', () => {
+describe('rootTokenSecret: which root credential an instance mints from', () => {
   test('a named secret is the Bearer on every call to the API', async () => {
     const { error, calls } = await runApply({
       config: { rootTokenSecret: 'LEEANDCO_ROOT_TOKEN' },
@@ -606,7 +606,7 @@ describe('rootTokenSecret — which root credential an instance mints from', () 
     }
     expect(error?.message).toContain('LEEANDCO_ROOT_TOKEN')
     // The default being present must not satisfy the instance, and must not be
-    // what the error talks about — that would send someone to the wrong key.
+    // what the error talks about: that would send someone to the wrong key.
     expect(error?.message).not.toContain('CLOUDFLARE_ROOT_TOKEN')
     expect(stub.calls).toHaveLength(0)
   })
@@ -618,7 +618,7 @@ describe('rootTokenSecret — which root credential an instance mints from', () 
 // was refused by D1 with error 10000, and accepted about five seconds later.
 // Measured across three trials the next day, `/tokens/verify` answered 200 at
 // 112/111/202 ms while the scope-gated call was still refusing at
-// 1621/610/808 ms — so verifying the token proves the wrong thing. The probe
+// 1621/610/808 ms, so verifying the token proves the wrong thing. The probe
 // has to exercise a capability the token was actually granted, and a READ one,
 // because write does not imply read on Cloudflare.
 //
@@ -670,7 +670,7 @@ describe('cloudflare-token readiness', () => {
     ])
   })
 
-  test('probes with the MINTED token — the root would pass while the token cannot act', async () => {
+  test('probes with the MINTED token: the root would pass while the token cannot act', async () => {
     const { probeCalls } = await applyThenProbe({
       config: { permissions: ['D1 Read'] },
       state: { permissionGroups: D1_GROUPS, createdValue: 'v-minted' },
@@ -701,13 +701,13 @@ describe('cloudflare-token readiness', () => {
     expect(error?.message).toContain('"D1 Read"')
   })
 
-  test('write-only permissions fall back to verifying the token — the weakest honest proof', async () => {
+  test('write-only permissions fall back to verifying the token, the weakest honest proof', async () => {
     const { error, probeCalls } = await applyThenProbe({
       config: { permissions: ['Workers Scripts Write'] },
       state: { createdValue: 'v-minted' },
     })
     expect(error).toBeUndefined()
-    // Account-owned, because that is what this module mints — the user-scoped
+    // Account-owned, because that is what this module mints: the user-scoped
     // verify is a different endpoint for a different kind of token.
     expect(probeCalls.map((c) => new URL(c.url).pathname)).toEqual([
       '/client/v4/accounts/acct-1/tokens/verify',

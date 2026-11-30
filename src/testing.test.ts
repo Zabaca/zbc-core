@@ -4,7 +4,7 @@ import { createTestContext, defineModule } from './index'
 
 /**
  * The harness is exercised the way a module author would: define a module,
- * call its `apply` with a test context, assert on what came back — no engine,
+ * call its `apply` with a test context, assert on what came back: no engine,
  * no provider, no hand-built context literal.
  */
 
@@ -56,7 +56,7 @@ describe('createTestContext', () => {
     expect(() =>
       ctx.output({ from: 'acct', output: 'nameServers' }, 'workerVars entry "NS"'),
     ).toThrow(
-      'workerVars entry "NS" references output "nameServers" on instance "acct", which emits an array, not a string — read it with ctx.outputValue instead',
+      'workerVars entry "NS" references output "nameServers" on instance "acct", which emits an array, not a string; read it with ctx.outputValue instead',
     )
   })
 

@@ -2,14 +2,14 @@ import { z } from 'zod'
 import { defineModule } from '../../src/define-module'
 import { cf, cfRaw } from '../cloudflare-api'
 
-// cloudflare-zone — a DNS zone's records as repo state instead of dashboard
+// cloudflare-zone: a DNS zone's records as repo state instead of dashboard
 // state. CLAUDE.md names Cloudflare DNS as off-box state we own; `cloudflare-token`
 // closed the token half of that gap in 2026-08 and this closes the records half.
 //
 // The module is AUTHORITATIVE over the zone: it computes the full
 // desired-vs-actual diff, creates what is missing, updates what has moved, and
 // reports everything present that nobody declared. What it does NOT do by
-// default is delete — `allowDelete` defaults to false, so the first thing a new
+// default is delete: `allowDelete` defaults to false, so the first thing a new
 // zone tells you is what it already contains, and removing any of it is a
 // second, deliberate edit. An authoritative module that deletes on sight is one
 // forgotten record away from taking a live service down on its first apply.
@@ -23,13 +23,13 @@ import { cf, cfRaw } from '../cloudflare-api'
 // `vendor/zbc/modules/cloudflare-email` onboards a domain for sending and
 // Cloudflare then provisions SPF, DKIM, DMARC and a bounce MX **server-side**.
 // Those records exist in the zone and appear in no instance file, so to an
-// authoritative zone module they look exactly like drift — and deleting them
+// authoritative zone module they look exactly like drift, and deleting them
 // silently stops outbound mail. They are matched STRUCTURALLY (see
 // `emailPurpose`) rather than by a hardcoded list of names, because Cloudflare
 // picks the DKIM selector labels itself and they differ per domain and per
 // onboarding.
 //
-// Matched records are excluded from the diff entirely — not merely from
+// Matched records are excluded from the diff entirely, not merely from
 // deletion. If they were only exempt from deletion they would still be in the
 // pairing pool, and a declared `google-site-verification=…` TXT at the apex
 // could pair against the SPF record and rewrite it. cloudflare-email's own
@@ -41,34 +41,34 @@ import { cf, cfRaw } from '../cloudflare-api'
 // and once created that record is structurally identical to a provisioned one,
 // so a blanket exclusion would make its second apply diverge forever. So a
 // declared record of a given email purpose CLAIMS the live record of that
-// purpose at that name — identical values converge as unchanged, differing
+// purpose at that name: identical values converge as unchanged, differing
 // values are a hard error. See `planZone`.
 //
 // ── `proxied` is required, and only where it means something ──────────────
 // A, AAAA and CNAME must state `proxied` explicitly; there is no default. The
 // flag decides whether traffic passes through Cloudflare at all, and a guessed
-// default is how a record silently starts or stops being proxied on a refactor
-// — the exact failure the 2026-07-27 zabaca.com zone migration hit, where
+// default is how a record silently starts or stops being proxied on a refactor,
+// the exact failure the 2026-07-27 zabaca.com zone migration hit, where
 // Cloudflare's own importer flipped three records to Proxied and nothing said
 // so. Other record types reject the flag outright (the schemas are `.strict()`)
 // so `proxied: false` on a TXT can never read as a considered choice.
 //
 // ── ZONE SETTINGS ARE FORWARD-ONLY, AND THAT IS NOT THE RECORD RULE ───────
-// `settings` converges zone-level settings — `always_use_https` and its
+// `settings` converges zone-level settings: `always_use_https` and its
 // neighbours. It lives here rather than in the deploying module because it is
 // state about the ZONE, and a Worker that happens to sit on a hostname in it is
 // not the thing that owns it (see ADR-0016).
 //
 // The rule is deliberately NOT the record rule. A zone carries every setting at
-// all times, so "present in Cloudflare, declared nowhere" — the sentence the
-// whole `allowDelete` design exists to answer — cannot be said about a setting.
+// all times, so "present in Cloudflare, declared nowhere" (the sentence the
+// whole `allowDelete` design exists to answer) cannot be said about a setting.
 // So: what is declared is converged, what is not declared is not read, not
 // reported and not touched. There is nothing to opt into and nothing to delete.
 //
 // What the settings converge CAN do is fail, and it does so before writing
 // anything at all. A setting the zone reports as `editable: false` is gated on
 // the account's plan; one absent from the zone's own list is an id Cloudflare
-// does not offer. Both refuse in the plan, ahead of the first record write —
+// does not offer. Both refuse in the plan, ahead of the first record write:
 // discovering either from a half-applied PATCH would leave the zone in a state
 // neither the file nor the previous apply describes. The one thing that can
 // already exist by then is the zone itself, when this apply created it, and
@@ -104,7 +104,7 @@ const ttlField = z.number().int().min(1).max(86400).default(AUTO_TTL)
 
 /**
  * A record type that can pass through Cloudflare's proxy. `proxied` is
- * REQUIRED — see the header. `.strict()` so a typo'd field is an error rather
+ * REQUIRED; see the header. `.strict()` so a typo'd field is an error rather
  * than a silently ignored intention.
  */
 const proxiableRecord = <T extends 'A' | 'AAAA' | 'CNAME'>(type: T) =>
@@ -114,7 +114,7 @@ const proxiableRecord = <T extends 'A' | 'AAAA' | 'CNAME'>(type: T) =>
       /** `@` or the zone name for the apex; anything else is taken relative to the zone. */
       name: z.string(),
       content: z.string(),
-      /** Required. No default is guessed — this decides whether Cloudflare is in the path. */
+      /** Required. No default is guessed: this decides whether Cloudflare is in the path. */
       proxied: z.boolean(),
       ttl: ttlField,
     })
@@ -180,7 +180,7 @@ export type RecordConfig = z.infer<typeof recordSchema>
  * every one of these is a string enum in the API with its own legal values, and
  * a typo in either half is rejected at the boundary instead of at the PATCH.
  *
- * `.partial()` because a declared setting is the unit — an instance says
+ * `.partial()` because a declared setting is the unit: an instance says
  * `always_use_https: 'on'` and says nothing about TLS, and that silence is
  * meaningful. `.strict()` so a setting nobody taught this module is a config
  * error rather than a key silently dropped and never applied.
@@ -211,13 +211,13 @@ const configSchema = z
     zone: z.string(),
     /**
      * Where the DNS credential comes from: `{ from, output }` into an imported
-     * instance's outputs — a `cloudflare-token` instance's `tokenValue`. Same
+     * instance's outputs: a `cloudflare-token` instance's `tokenValue`. Same
      * shape `vendor/zbc/modules/cloudflare` uses. Deliberately not optional and
      * deliberately not a secrets.yaml key: a zone credential that sits at rest
      * is a zone credential nobody rotates.
      */
     apiToken: z.object({
-      /** Instance name — must be listed in this instance's `imports`. */
+      /** Instance name; must be listed in this instance's `imports`. */
       from: z.string(),
       /** Which output of that instance holds the token value. */
       output: z.string(),
@@ -376,7 +376,7 @@ export type EmailPurpose = 'SPF' | 'DMARC' | 'DKIM' | 'bounce-MX' | 'routing-MX'
  *
  *   - a `_domainkey` label anywhere in the name is a DKIM selector, whatever
  *     the record type (Cloudflare has used both TXT and CNAME for it);
- *   - a TXT whose value opens `v=spf1` is an SPF policy — the one record where
+ *   - a TXT whose value opens `v=spf1` is an SPF policy, the one record where
  *     a duplicate is worse than a wrong value, because two SPF records make
  *     SPF evaluation fail outright rather than fall back;
  *   - a TXT at a `_dmarc` label, or opening `v=DMARC1`, is the DMARC policy;
@@ -407,7 +407,7 @@ const PROXIABLE = new Set(['A', 'AAAA', 'CNAME'])
 /** Records are grouped by (type, name); several may legitimately share one key. */
 const groupKey = (record: { type: string; name: string }) => `${record.type}\0${record.name}`
 
-/** Same value at the same name — the strongest pairing signal available. */
+/** Same value at the same name: the strongest pairing signal available. */
 function sameValue(a: DesiredRecord, b: DesiredRecord): boolean {
   return (
     normalizeContent(a.type, a.content) === normalizeContent(b.type, b.content) &&
@@ -452,7 +452,7 @@ export interface ZonePlan {
  * pairing within a (type, name) group is two-pass: identical values pair first,
  * then whatever is left pairs in declaration order. That ordering is what makes
  * a changed value an UPDATE rather than a delete-then-create, and it keeps
- * round-robin sets stable — with two A records at the apex and one of them
+ * round-robin sets stable: with two A records at the apex and one of them
  * edited, the untouched one still pairs with itself instead of being rewritten
  * and its neighbour deleted.
  */
@@ -469,7 +469,7 @@ export function planZone(input: { desired: DesiredRecord[]; actual: ActualRecord
     else candidates.push(record)
   }
 
-  // A record can look email-provisioned and still be ours — a zone with no
+  // A record can look email-provisioned and still be ours: a zone with no
   // cloudflare-email instance behind it may declare its own SPF or DMARC, and
   // once created that record is structurally indistinguishable from one
   // Cloudflare provisioned. So a declared record of some email purpose CLAIMS
@@ -482,7 +482,7 @@ export function planZone(input: { desired: DesiredRecord[]; actual: ActualRecord
   //                      evaluation fail outright rather than fall back).
   //
   // Anything left in `emailProvisioned` after this pass is claimed by nobody,
-  // and is excluded from the pairing pools below — not merely exempted from
+  // and is excluded from the pairing pools below, not merely exempted from
   // deletion. Exemption alone would leave it in the pool, where a declared
   // `google-site-verification=…` TXT at the apex could pair against the SPF
   // record and rewrite it.
@@ -505,7 +505,7 @@ export function planZone(input: { desired: DesiredRecord[]; actual: ActualRecord
           `already exists with a different value (${describeRecord(claimed.record)}). Records of ` +
           `this shape are provisioned server-side by the cloudflare-email module when a domain is ` +
           `onboarded for sending, and rewriting one in place breaks mail exactly as deleting it ` +
-          `would — two SPF records do not merge, they fail. Copy the live value into this ` +
+          `would: two SPF records do not merge, they fail. Copy the live value into this ` +
           `instance if it is yours to keep, or take the domain off cloudflare-email first.`,
       )
     }
@@ -532,7 +532,7 @@ export function planZone(input: { desired: DesiredRecord[]; actual: ActualRecord
     const pool = pools.get(key) ?? []
     const pending: DesiredRecord[] = []
 
-    // Pass 1 — identical values pair with themselves, wherever they sit.
+    // Pass 1: identical values pair with themselves, wherever they sit.
     for (const desired of group) {
       const index = pool.findIndex((actual) => sameValue(desired, actual))
       if (index < 0) {
@@ -544,7 +544,7 @@ export function planZone(input: { desired: DesiredRecord[]; actual: ActualRecord
       else unchanged.push(actual)
     }
 
-    // Pass 2 — what is left is an edit of what is left, in declaration order.
+    // Pass 2: what is left is an edit of what is left, in declaration order.
     for (const desired of pending) {
       const actual = pool.shift()
       if (actual) update.push({ actual, desired })
@@ -596,7 +596,7 @@ export interface SettingsPlan {
  * ⚠️ The value is compared BEFORE `editable` is consulted, and the order is
  * load-bearing. Cloudflare reports the effective value of a plan-gated setting
  * alongside `editable: false`, so a zone that already holds the declared value
- * is converged — there is nothing to write, and refusing would make the whole
+ * is converged: there is nothing to write, and refusing would make the whole
  * instance permanently un-appliable (records included) over a no-op. Only a
  * setting that must actually MOVE and cannot is a refusal.
  */
@@ -667,7 +667,7 @@ async function listRecords(token: string, zoneId: string): Promise<ActualRecord[
     const totalPages = envelope.result_info?.total_pages ?? 1
     if (page >= totalPages || envelope.result.length === 0) return out
   }
-  throw new Error('refusing to apply: more than 5000 DNS records in the zone — read them by hand')
+  throw new Error('refusing to apply: more than 5000 DNS records in the zone; read them by hand')
 }
 
 /** The request body Cloudflare wants for one declared record. */
@@ -683,7 +683,7 @@ function recordBody(record: DesiredRecord): Record<string, unknown> {
     content: record.content,
     ttl: record.ttl,
   }
-  // `proxied` is sent only where it exists as a concept — see the header.
+  // `proxied` is sent only where it exists as a concept; see the header.
   if (PROXIABLE.has(record.type)) body.proxied = record.proxied ?? false
   if (record.type === 'MX') body.priority = record.priority ?? 0
   return body
@@ -819,7 +819,7 @@ export const cloudflareZoneModule = defineModule({
       `  Zone ${config.zone} (${zone.id}): ${desired.length} declared, ${actual.length} present`,
     )
     for (const { record, purpose } of plan.emailProvisioned) {
-      console.log(`    · ${describeRecord(record)} — left alone (cloudflare-email ${purpose})`)
+      console.log(`    · ${describeRecord(record)}, left alone (cloudflare-email ${purpose})`)
     }
 
     // 3. Plan the settings BEFORE any record is written. A settings refusal
@@ -829,7 +829,7 @@ export const cloudflareZoneModule = defineModule({
     // explicitly-undefined key in zod's output, and an instance written in the
     // environment-conditional style this repo uses elsewhere
     // (`always_use_https: process.env.X ? 'on' : undefined`) would otherwise
-    // reach Cloudflare as a PATCH with an empty body — after the records had
+    // reach Cloudflare as a PATCH with an empty body, after the records had
     // already been written, which is the one thing the plan-first order exists
     // to prevent.
     const desiredSettings: Record<string, string> = {}
@@ -844,14 +844,14 @@ export const cloudflareZoneModule = defineModule({
         const parts: string[] = []
         if (settingsPlan.notEditable.length > 0) {
           parts.push(
-            `${settingsPlan.notEditable.join(', ')} — these must move and the zone reports them ` +
+            `${settingsPlan.notEditable.join(', ')}: these must move and the zone reports them ` +
               `as not editable, which on Cloudflare means the setting is gated on the account's ` +
               `plan`,
           )
         }
         if (settingsPlan.missing.length > 0) {
           parts.push(
-            `${settingsPlan.missing.join(', ')} — Cloudflare does not offer a setting under ` +
+            `${settingsPlan.missing.join(', ')}: Cloudflare does not offer a setting under ` +
               `these ids on this zone`,
           )
         }
@@ -888,8 +888,8 @@ export const cloudflareZoneModule = defineModule({
         console.log(`    - deleted ${describeRecord(record)} (undeclared)`)
       } else {
         console.log(
-          `    ! drift: ${describeRecord(record)} exists in Cloudflare and is declared nowhere ` +
-            `— set allowDelete: true on this instance to remove it`,
+          `    ! drift: ${describeRecord(record)} exists in Cloudflare and is declared nowhere` +
+            `; set allowDelete: true on this instance to remove it`,
         )
       }
     }

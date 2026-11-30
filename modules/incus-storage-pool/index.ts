@@ -2,9 +2,9 @@ import { z } from 'zod'
 import { execSync } from 'node:child_process'
 import { defineModule } from '../../src/define-module'
 
-// Creates an Incus storage pool. Exists so the `dir` default — which has no
+// Creates an Incus storage pool. Exists so the `dir` default (which has no
 // reflinks, so every `incus copy` rewrites the whole rootfs, and no quotas, so
-// a runaway guest eats the host's disk — is a choice rather than an accident.
+// a runaway guest eats the host's disk) is a choice rather than an accident.
 //
 // The subtlety this module owns: incus only advertises a storage driver whose
 // *userland tools* it can find, and it probes for them once, at daemon start.
@@ -38,7 +38,7 @@ function runStatus(cmd: string, timeout?: number): { code: number; out: string }
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
 
-/** Drivers the daemon says it can use. `incus info` is YAML — it has no --format flag. */
+/** Drivers the daemon says it can use. `incus info` is YAML: it has no --format flag. */
 export function parseDrivers(infoYaml: string): string[] {
   const parsed = (Bun.YAML.parse(infoYaml) ?? {}) as {
     environment?: { storage_supported_drivers?: Array<{ name?: string }> }
@@ -127,7 +127,7 @@ export const incusStoragePoolModule = defineModule({
       if (!drivers().includes(config.driver)) {
         throw new Error(`incus still does not support ${config.driver} after installing ${pkg}`)
       }
-      console.log(`  incus restarted — ${config.driver} driver available`)
+      console.log(`  incus restarted: ${config.driver} driver available`)
     }
 
     const { code, out } = runStatus('sudo incus storage list --format json')

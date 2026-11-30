@@ -8,7 +8,7 @@ import { classifySendingDns, cloudflareEmailModule, readSendingDnsRecord } from 
 // against active|verified|locked and reported as `Sending DNS pending`.
 //
 // So "I could not find the field" was printed as a claim about the customer's
-// DNS. On cedarpad.com it fired on all four records — MX, SPF, DKIM, DMARC —
+// DNS. On cedarpad.com it fired on all four records (MX, SPF, DKIM, DMARC)
 // every apply, while every one of them resolved correctly and `_dmarc` was
 // `p=reject`, under which unaligned mail is refused rather than delivered. The
 // passwordless login emails arriving were proof the records were fine.
@@ -32,7 +32,7 @@ describe('readSendingDnsRecord', () => {
 
   // The defect, at its source: no status field must read as "not reported",
   // never as a status string that downstream comparisons can fail.
-  test('reports null — not "unknown" — when the API carried no status', () => {
+  test('reports null, not "unknown", when the API carried no status', () => {
     expect(readSendingDnsRecord(rec(), 'example.com').status).toBeNull()
   })
 
@@ -59,7 +59,7 @@ describe('classifySendingDns', () => {
     expect(v.unreported).toEqual([])
   })
 
-  test('a reported status outside that set is pending — the real warning survives', () => {
+  test('a reported status outside that set is pending: the real warning survives', () => {
     const v = read([rec({ status: 'initializing' })])
     expect(v.pending.map((p) => p.status)).toEqual(['initializing'])
     expect(v.unreported).toEqual([])
@@ -89,8 +89,8 @@ describe('classifySendingDns', () => {
 //
 // Until 2026-09-02 this file carried a private `cfFetch` with its own error
 // types and its own copy of the base URL. It now calls `../cloudflare-api`, and
-// the two things the copy did that the seam did not — a typed error carrying
-// the status, and per-code scope guidance — moved into the seam as `CfError`
+// the two things the copy did that the seam did not (a typed error carrying
+// the status, and per-code scope guidance) moved into the seam as `CfError`
 // and `CfOptions.hints` rather than being dropped.
 //
 // The scope hint is the operator-facing half: a 10000 means the token is short

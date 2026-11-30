@@ -388,7 +388,7 @@ describe('what the schema refuses before an apply can run', () => {
     // leeandco requires it: its Worker verifies an assertion and derives the
     // issuer from that string. A service-token application verifies nothing and
     // derives nothing, so requiring the field would make consumers write down a
-    // value that plays no part — and a value nobody uses is a value nobody
+    // value that plays no part, and a value nobody uses is a value nobody
     // keeps right.
     const parsed = cloudflareAccessModule.configSchema.parse({
       accountId: 'acc',
@@ -405,7 +405,7 @@ describe('what the schema refuses before an apply can run', () => {
     // The rename PUT must carry `auth_domain` (Cloudflare has no PATCH for the
     // resource), and what makes that safe is that the value echoed has already
     // been compared against a declared one. With nothing declared there is
-    // nothing to compare, so the write would be choosing the issuer — the exact
+    // nothing to compare, so the write would be choosing the issuer: the exact
     // failure the comparison exists to prevent.
     expect(() =>
       cloudflareAccessModule.configSchema.parse({
@@ -573,7 +573,7 @@ describe('how people sign in, which is the half the policies cannot supply', () 
     // the whole Zero Trust organisation, so an instance declaring one for a new
     // application is pointed at the provider set every other application in the
     // account already depends on. A converge loop that removed on sight would
-    // take the `cloudflare` provider — how an operator signs in — away from all
+    // take the `cloudflare` provider (how an operator signs in) away from all
     // of them, and would lock out whoever ran the apply.
     const plan = planIdentityProviders({ declared: ['onetimepin'], actual: [idp('cloudflare')] })
     expect(plan.undeclared.map((p) => p.type)).toEqual(['cloudflare'])
@@ -724,7 +724,7 @@ function installFetch(world: World): void {
 
     // THE WHOLE BODY IS STORED, because the real API answers with every field
     // it was sent. A stub that kept only name, domain and session duration was
-    // fine while the module compared only those three — and the moment the
+    // fine while the module compared only those three, and the moment the
     // comparison was derived from the body instead, four "the second apply
     // changes nothing" tests went red against a fixture that could never have
     // matched. The stub was less faithful than the thing it models, and the
@@ -833,7 +833,7 @@ const mint = (over: Record<string, unknown> = {}) => act('mint', over)
  * THE SHAPE THIS MODULE REPLACES, pinned so the promotion cannot become a
  * replacement.
  *
- * `cloudflare-access` before this change built exactly one policy — always
+ * `cloudflare-access` before this change built exactly one policy: always
  * `non_identity`, always including a service token it minted itself, with
  * `serviceTokenName` required and `sessionDuration` defaulting to `0s`. One
  * consumer runs on it today. If the general module cannot express that config
@@ -918,7 +918,7 @@ describe('the machine-only shape the vendored module could express', () => {
       session_duration: '0s',
       include: [{ service_token: { token_id: out.serviceTokenId } }],
     })
-    // No people policy at all — not an empty one, which would be a policy
+    // No people policy at all, not an empty one, which would be a policy
     // admitting nobody sitting on the application waiting to be filled in.
     expect(world.policies.some((p) => p.decision === 'allow')).toBe(false)
     expect(out.emails).toEqual([])
@@ -934,7 +934,7 @@ describe('the machine-only shape the vendored module could express', () => {
     })
   })
 
-  test('the second apply does NOT rotate — the caller keeps the secret it holds', async () => {
+  test('the second apply does NOT rotate; the caller keeps the secret it holds', async () => {
     // The asymmetry with `cloudflare-token`, which rolls its value every apply.
     // An Access service token's consumer is somebody ELSE, deployed from a
     // different repo on a different cadence, so rolling on every apply would
@@ -967,7 +967,7 @@ describe('the machine-only shape the vendored module could express', () => {
   test('an application already on the domain is converged, not duplicated', async () => {
     // The two modules being merged here disagreed on the converge identity: the
     // vendored one found its application by NAME, and leeandco's by DOMAIN. Each
-    // is right about a different failure — a rename in the file must not orphan
+    // is right about a different failure: a rename in the file must not orphan
     // the live application, and two applications on one hostname and path is a
     // configuration nobody can reason about. So the domain is tried first and
     // the name second, and this is the half that would be lost by keeping only
@@ -1433,7 +1433,7 @@ describe('identity providers, converged against a live organisation', () => {
 
   test('a provider already offered is never created a second time', async () => {
     // Matched by TYPE. `onetimepin` carries no name at all, so a name match
-    // would create a second one on every apply, forever — and each would work,
+    // would create a second one on every apply, forever, and each would work,
     // so nothing would fail and nothing would report it.
     const world = emptyWorld({ providers: [{ id: 'idp-otp', type: 'onetimepin', name: '' }] })
     installFetch(world)
@@ -1449,7 +1449,7 @@ describe('identity providers, converged against a live organisation', () => {
     ).toBe(false)
     expect(world.providers).toHaveLength(1)
     // The second apply against an account that already offered it changes
-    // nothing at all — which is only an honest assertion because the first
+    // nothing at all, which is only an honest assertion because the first
     // apply above already created the application.
     expect(out.changed).toBe(false)
   })
@@ -1493,13 +1493,13 @@ describe('identity providers, converged against a live organisation', () => {
  * Identity providers are ORGANISATION-level. An instance declaring one for a
  * new application is pointed at the provider set every other Access application
  * in the account already depends on, so a DELETE here does not affect this
- * application — it removes a way to sign in from all of them, including the
+ * application: it removes a way to sign in from all of them, including the
  * `cloudflare` provider that is how the operator running the apply gets back in.
  *
  * The test above covers the path a fake account exercises. This one covers the
  * paths it does not: a delete added behind a new flag, in a branch no fixture
  * reaches, or in a cleanup limb. A source scan is a blunt instrument and is
- * worth it here because the failure is account-wide and silent — and because
+ * worth it here because the failure is account-wide and silent, and because
  * this property could NOT be confirmed against the live Zabaca organisation:
  * the only Cloudflare credential at rest holds "Account API Tokens Write" and
  * nothing else, and a list endpoint answers a scopeless token with `[]` rather
@@ -1511,8 +1511,8 @@ describe('identity providers are never deleted, on any path', () => {
     const deletes = source
       .split('\n')
       .filter((line) => line.includes("'DELETE'") || line.includes('"DELETE"'))
-    // There IS one delete in this module — an undeclared POLICY, behind
-    // allowDelete — so an assertion of "no DELETE at all" would be wrong as
+    // There IS one delete in this module (an undeclared POLICY, behind
+    // allowDelete), so an assertion of "no DELETE at all" would be wrong as
     // well as brittle. What must hold is that none of them names a provider.
     expect(deletes.length).toBeGreaterThan(0)
     for (const line of deletes) {
@@ -1530,14 +1530,14 @@ describe('identity providers are never deleted, on any path', () => {
 /**
  * TWO REPORTING DEFECTS IN ONE FAMILY: the module saying something untrue about
  * what it just did. Neither misconfigures anything, and that is exactly why
- * both survived a release — nothing fails, somebody just reads a wrong line.
+ * both survived a release: nothing fails, somebody just reads a wrong line.
  */
 describe('what the apply says about signing in', () => {
   test('an instance declaring no provider reports the ones a person can use', () => {
     // The line answers "can a person sign in", not "what did this instance
     // declare". Declaring none is the RECOMMENDED configuration when the
-    // organisation already offers what is needed — declaring one converges
-    // nothing and needs write access over state four other applications share —
+    // organisation already offers what is needed (declaring one converges
+    // nothing and needs write access over state four other applications share),
     // so the recommended case was the one that read as an open contradiction of
     // the two lines printed just above it.
     expect(signInWith({ declared: [], undeclared: ['onetimepin', 'cloudflare'] })).toBe(
@@ -1554,7 +1554,7 @@ describe('what the apply says about signing in', () => {
   test('an organisation offering nothing still says so', () => {
     // The mirror case, and the reason this is not just "print more". If the
     // organisation really offers no provider, the line must still say nobody
-    // can sign in — otherwise the fix trades a false alarm for a false
+    // can sign in; otherwise the fix trades a false alarm for a false
     // reassurance, which is the worse of the two.
     expect(signInWith({ declared: [], undeclared: [] })).toBe('(nothing, so nobody can sign in)')
   })
@@ -1563,9 +1563,9 @@ describe('what the apply says about signing in', () => {
 describe('the summary line an apply actually prints', () => {
   // Exporting a correct helper and not calling it would leave every apply as
   // wrong as it was, so this drives the REAL apply and reads what it printed.
-  // The module's own history has this failure in it twice over — `announce`
+  // The module's own history has this failure in it twice over (`announce`
   // and `describeCfErrors` both needed a test at the call site rather than at
-  // the function — and a mutation that reverts the call site is otherwise
+  // the function), and a mutation that reverts the call site is otherwise
   // invisible.
   const printed: string[] = []
   const realLog = console.log
@@ -1640,7 +1640,7 @@ describe('what the apply reports as changed about the application', () => {
   test('EVERY field the body writes is compared, not a chosen three', () => {
     // The defect this replaces compared name, domain and session_duration and
     // nothing else. `app_launcher_visible` is written on every apply from a
-    // default, so flipping it was a change being MADE and not reported — which
+    // default, so flipping it was a change being MADE and not reported, which
     // is a different thing from drift being accepted, and the comment defending
     // the old subset only ever argued the latter.
     for (const [field, value] of [
@@ -1657,7 +1657,7 @@ describe('what the apply reports as changed about the application', () => {
     }
   })
 
-  test('the guard is not vacuous — it compares every key the body carries', () => {
+  test('the guard is not vacuous: it compares every key the body carries', () => {
     // Without this, a comparison that looked at nothing would pass every case
     // above by reporting `[]`, and the case above would only prove it reports
     // `[]` for a match.
@@ -1698,8 +1698,8 @@ describe('app_launcher_visible defaults to what omitting it has always meant', (
   test('an instance declaring nothing leaves it as Cloudflare would', () => {
     // A PUT is a full replace, so "omit the field" and "send Cloudflare's own
     // default" are the same act and the module has no third option. Defaulting
-    // to `false` therefore made every migrating consumer's first apply a change
-    // — silently, since the field was not compared.
+    // to `false` therefore made every migrating consumer's first apply a change,
+    // silently, since the field was not compared.
     expect(cloudflareAccessModule.configSchema.parse(base).appLauncherVisible).toBe(true)
   })
 

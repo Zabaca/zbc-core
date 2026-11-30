@@ -59,7 +59,7 @@ export async function waitUntilReachable(
  * drizzle into a repository that has no migrations to run. A plain
  * `await import('@libsql/client')` contradicts that: it is a module TypeScript
  * must resolve at compile time, so every consumer that took the module at its
- * word and skipped them compiles three unresolvable imports — `modules/` is the
+ * word and skipped them compiles three unresolvable imports; `modules/` is the
  * tree they vendor, so the errors are theirs, not just ours.
  *
  * Going through a specifier the compiler cannot fold to a literal moves that
@@ -80,7 +80,7 @@ interface LibsqlClient {
   close(): void
 }
 
-/** The handle is opaque here — it is created and then handed straight to `migrate`. */
+/** The handle is opaque here: it is created and then handed straight to `migrate`. */
 interface DrizzleLibsqlModule {
   drizzle(client: LibsqlClient): unknown
 }
@@ -113,7 +113,7 @@ export const tursoModule = defineModule({
     // Imported here rather than at the top of the file, the way the migration
     // dependencies below already are: a consumer that vendors zbc-core but
     // declares no turso instance never installs `@tursodatabase/api`, and an
-    // eager import makes merely *loading* this module throw for them — which
+    // eager import makes merely *loading* this module throw for them, which
     // took `reachable.test.ts` down with it, a test that touches no client at
     // all. Nothing needs the API client until an apply actually runs.
     const { createClient } = await import('@tursodatabase/api')
@@ -145,7 +145,7 @@ export const tursoModule = defineModule({
           console.log(`  Created group "${config.group}" at ${config.primaryLocation}`)
         }
       } catch {
-        // Group may already exist — continue
+        // Group may already exist; continue
       }
 
       const created = await turso.databases.create(config.dbName, { group: config.group })
@@ -207,7 +207,7 @@ export const tursoModule = defineModule({
       await turso.databases.delete(config.dbName)
       console.log(`  Deleted database "${config.dbName}"`)
     } catch {
-      console.log(`  Database "${config.dbName}" not found — skipping`)
+      console.log(`  Database "${config.dbName}" not found; skipping`)
     }
   },
 })

@@ -6,14 +6,14 @@ import { defineModule } from '../../src/define-module'
 import type { ApplyContext } from '../../src/types'
 
 /**
- * cloudflare — deploys a Cloudflare Worker (optionally with static assets, a
+ * cloudflare: deploys a Cloudflare Worker (optionally with static assets, a
  * Durable Object, and a Container) via `wrangler deploy`.
  *
  * This is a THIN orchestrator, the same shape as the turso module: `apply` runs
  * on the operator machine, reads CF creds through `ctx.secret`, runs an optional
  * local build, then shells `wrangler deploy` in the package's own directory. The
  * Worker TOPOLOGY (name, assets binding, durable_objects, containers,
- * migrations) lives in that package's `wrangler.jsonc` — wrangler is the source
+ * migrations) lives in that package's `wrangler.jsonc`: wrangler is the source
  * of truth for it, not this module. That keeps the module reusable for both
  * plain assets Workers (e.g. a static Astro/Next site) and container-backed
  * payloads (e.g. a DO-bound NATS server).
@@ -38,7 +38,7 @@ import type { ApplyContext } from '../../src/types'
  *     regex still matches a renamed worker's URL.
  * Setting both is legal and targets the `--name` worker: `deploy` and `delete`
  * honour `--name` on its own, and the secret push passes `--name` ALONE for the
- * same target — wrangler's secret commands would otherwise concatenate the two
+ * same target: wrangler's secret commands would otherwise concatenate the two
  * into a `<workerName>-<wranglerEnv>` script nothing deployed (see step 4).
  *
  * IMPORT SYNC: `workerSecrets` and `workerVars` entries can be either a plain
@@ -47,8 +47,8 @@ import type { ApplyContext } from '../../src/types'
  * (`ctx.output({ from, output }, field)`, resolved by the engine from that
  * instance's validated outputs). Secrets are pushed via `wrangler secret put`, piped
  * through stdin; vars are passed as `wrangler deploy --var KEY:VALUE`. The two
- * are deliberately separate fields — a var is visible in `wrangler.jsonc`/the
- * dashboard, a secret is not — so an imported value's exposure is an explicit
+ * are deliberately separate fields (a var is visible in `wrangler.jsonc`/the
+ * dashboard, a secret is not), so an imported value's exposure is an explicit
  * per-entry choice, never inferred. Referencing an instance not listed in this
  * instance's `imports`, or an output key that instance doesn't emit, is a hard
  * error naming both.
@@ -96,7 +96,7 @@ function wrangler(workdir: string, args: string[], env: NodeJS.ProcessEnv, input
  * timestamp makes each such apply its own deploy, which is the honest answer
  * when the content is whatever happened to be on disk.
  *
- * Absence is a hard error rather than a silent skip — see `deployIdVar`.
+ * Absence is a hard error rather than a silent skip; see `deployIdVar`.
  */
 function resolveDeployId(projectRoot: string, varName: string): string {
   const fromCi = process.env.GITHUB_SHA?.trim()
@@ -211,7 +211,7 @@ export function routeUrl(routes: string[]): string {
 /**
  * A worker secret/var entry: a plain name (resolved from this environment's
  * secrets.yaml), a `{ name, value }` literal (vars that are per-instance
- * config rather than secrets — e.g. DEFAULT_FROM — so a generic wrangler.jsonc
+ * config rather than secrets, e.g. DEFAULT_FROM, so a generic wrangler.jsonc
  * needs no editing), a `{ name, from, output }` reference into an imported
  * instance's outputs (`ctx.output`), or a `{ name, secret }`
  * pair that exposes a secrets.yaml key under a different env var name.
@@ -227,7 +227,7 @@ const workerValueSchema = z.union([
   z.object({
     /** Env var name inside the Worker. */
     name: z.string(),
-    /** Instance name — must be listed in this instance's `imports`. */
+    /** Instance name; must be listed in this instance's `imports`. */
     from: z.string(),
     /** Which output of that instance to read. */
     output: z.string(),
@@ -241,7 +241,7 @@ const workerValueSchema = z.union([
      * The plain-string form already reads a secret, but it forces the Worker's
      * env var to be spelled exactly like the secret. An app whose interface
      * says `WALGIT_S3_ACCESS_KEY_ID` cannot then read a credential filed as
-     * `WAREHOUSE_R2_ACCESS_KEY_ID` — and the alternative is a second copy of
+     * `WAREHOUSE_R2_ACCESS_KEY_ID`, and the alternative is a second copy of
      * the same credential under a second name, which is one more thing to
      * forget when it rotates. Same form, same reason, as the `fly` module's.
      */
@@ -280,7 +280,7 @@ function resolveWorkerValue(
  *
  * `workerSecrets`/`workerVars` carry an imported output into the worker's ENV.
  * Neither can reach a BINDING, because a binding is a field inside the wrangler
- * config file and wrangler has no CLI flag for it — which is why four consumers
+ * config file and wrangler has no CLI flag for it, which is why four consumers
  * wrote a `d1` module and every one of them still hardcoded `database_id` in
  * `wrangler.jsonc`. So the module patches a generated copy of that file and
  * deploys with `--config`.
@@ -289,7 +289,7 @@ function resolveWorkerValue(
  * the binding array (`d1_databases`, `kv_namespaces`, `vectorize`, and dotted
  * for nested ones like `queues.producers`), and `field` is the key on the
  * matched entry to set (`database_id`, `id`, `bucket_name`, …). A new
- * Cloudflare resource type therefore needs no new key on this module — the
+ * Cloudflare resource type therefore needs no new key on this module; the
  * alternative was `cloudflare` absorbing one config key per resource type, and
  * per-type keys are how it started absorbing whole modules.
  *
@@ -313,7 +313,7 @@ const bindingSchema = z.union([
     type: z.string(),
     binding: z.string(),
     field: z.string(),
-    /** Instance name — must be listed in this instance's `imports`. */
+    /** Instance name; must be listed in this instance's `imports`. */
     from: z.string(),
     /** Which output of that instance holds the value. */
     output: z.string(),
@@ -327,7 +327,7 @@ interface ResolvedBinding {
   binding: string
   field: string
   value: string
-  /** Which config key this came from — `bindings` or `r2Bindings` — so an
+  /** Which config key this came from (`bindings` or `r2Bindings`), so an
    * error points the operator at a key their instance file actually has. */
   label: string
 }
@@ -357,7 +357,7 @@ const r2BindingSchema = z.union([
   }),
   z.object({
     binding: z.string(),
-    /** Instance name — must be listed in this instance's `imports`. */
+    /** Instance name; must be listed in this instance's `imports`. */
     from: z.string(),
     /** Which output of that instance holds the bucket name. */
     output: z.string(),
@@ -417,7 +417,7 @@ function stripJsoncComments(src: string): string {
   return out
 }
 
-/** Remove trailing commas (`,}` / `,]`), string-aware — JSONC allows them. */
+/** Remove trailing commas (`,}` / `,]`), string-aware (JSONC allows them). */
 function stripTrailingCommas(src: string): string {
   let out = ''
   let inStr = false
@@ -472,7 +472,7 @@ function bindingArrayAt(
  * `durable_objects`, …) are NOT inheritable, so a `--env preview` deploy reads
  * `env.preview`'s arrays and ignores the top-level ones entirely. Patching a
  * top-level declaration and reporting the binding as wired would ship a worker
- * with no such binding at all — wrangler only warns — which is the failure this
+ * with no such binding at all (wrangler only warns), which is the failure this
  * whole config key exists to prevent. So with `wranglerEnv` set, only that
  * env block is searched.
  *
@@ -512,27 +512,27 @@ export const cloudflareModule = defineModule({
     workdir: z.string(),
     /**
      * Cloudflare account id. Not a secret (it appears in the dashboard URL), so
-     * it lives in config — only the API token is held in secrets.yaml.
+     * it lives in config; only the API token is held in secrets.yaml.
      */
     accountId: z.string(),
     /**
      * Where the deploy credential comes from. Omit to read
      * `CLOUDFLARE_API_TOKEN` from this environment's secrets.yaml (the
      * original behavior). Set `{ from, output }` to pull it from an imported
-     * instance's outputs instead — e.g. a `cloudflare-token` instance's
-     * `tokenValue` — so a minted, per-apply-rolled deploy token flows straight
+     * instance's outputs instead (e.g. a `cloudflare-token` instance's
+     * `tokenValue`), so a minted, per-apply-rolled deploy token flows straight
      * to wrangler and never sits at rest. `destroy` resolves it the same way:
      * the engine applies the imported instance on demand when a teardown asks
-     * for its output, so an environment that destroys workers — an ephemeral
-     * instance, or `zbc destroy preview` — needs no secrets.yaml fallback.
+     * for its output, so an environment that destroys workers (an ephemeral
+     * instance, or `zbc destroy preview`) needs no secrets.yaml fallback.
      */
     apiToken: z.object({ from: z.string(), output: z.string() }).optional(),
     /** Optional local build run before deploy (e.g. `vite build` for assets). */
     build: buildSchema.optional(),
     /**
      * Worker secrets to push after deploy. Each entry is either a plain name
-     * — a key in this environment's secrets.yaml, becoming a Worker secret
-     * binding of the same name (read at runtime as `env.<NAME>`) — a
+     * (a key in this environment's secrets.yaml, becoming a Worker secret
+     * binding of the same name (read at runtime as `env.<NAME>`)), a
      * `{ name, secret }` pair exposing a secrets.yaml key under a different
      * name, or a `{ name, from, output }` reference into an imported
      * instance's outputs.
@@ -541,8 +541,8 @@ export const cloudflareModule = defineModule({
     workerSecrets: z.array(workerValueSchema).default([]),
     /**
      * Worker vars to set at deploy time (`wrangler deploy --var KEY:VALUE`).
-     * Same entry shape as `workerSecrets` — plain name (from secrets.yaml) or
-     * `{ name, from, output }` — but for non-secret, publicly-visible config.
+     * Same entry shape as `workerSecrets` (plain name (from secrets.yaml) or
+     * `{ name, from, output }`) but for non-secret, publicly-visible config.
      * Unlike secrets, var values are passed on the command line, so never
      * route sensitive values through this field.
      */
@@ -551,7 +551,7 @@ export const cloudflareModule = defineModule({
      * Override which R2 bucket each named `r2_buckets` binding attaches to.
      * Entries are `{ binding, bucketName }` literals or `{ binding, from,
      * output }` references into an imported instance's outputs (the r2 module
-     * emits `bucketName`). Lets the package's wrangler config stay generic —
+     * emits `bucketName`). Lets the package's wrangler config stay generic:
      * the per-project bucket lives here, next to the other identifiers.
      *
      * Shorthand for `bindings` below, which does the same for any binding
@@ -564,12 +564,12 @@ export const cloudflareModule = defineModule({
      * imported instance's outputs (or a literal), for ANY binding type:
      * `{ type: 'd1_databases', binding: 'DB', field: 'database_id', from:
      * 'app-db', output: 'databaseId' }`. `type` is the wrangler config key
-     * holding the binding array (dotted for nested ones — `queues.producers`),
+     * holding the binding array (dotted for nested ones, `queues.producers`),
      * `field` the key on the matched entry to set.
      *
      * This is what `workerSecrets`/`workerVars` cannot do: those reach the
      * worker's ENV, and a binding lives in the config file wrangler reads. The
-     * binding must already be DECLARED there (placeholder id and all) — only
+     * binding must already be DECLARED there (placeholder id and all): only
      * the identifier comes from here, so wrangler keeps owning topology and a
      * typo'd binding is a hard error rather than a silently-added binding.
      */
@@ -578,7 +578,7 @@ export const cloudflareModule = defineModule({
      * Name a Worker var after the deploy itself: the deployed commit
      * (`GITHUB_SHA` in CI, `git rev-parse HEAD` locally, `<sha>-dirty-<ms>` on
      * a working tree with changes), passed as `--var <name>:<id>` like any
-     * other var. Unset — the default — injects nothing.
+     * other var. Unset (the default) injects nothing.
      *
      * It is worth a key of its own because a var is the ONLY channel a Worker
      * has for telling a container-backed payload that a deploy happened at all.
@@ -589,7 +589,7 @@ export const cloudflareModule = defineModule({
      * deploy changed only code. This gives it something: every deploy from a
      * new commit changes this value, and no deploy from the same commit does.
      *
-     * Also the only place the deployed commit is written down — Cloudflare
+     * Also the only place the deployed commit is written down: Cloudflare
      * numbers container versions itself (v50, v51) and nothing else in a deploy
      * names the code inside one.
      *
@@ -599,7 +599,7 @@ export const cloudflareModule = defineModule({
      * A HARD ERROR when no id can be resolved (not CI, not a git checkout).
      * Silently omitting it would deploy the payload with no deploy marker,
      * which is exactly the invisible staleness the key exists to prevent. An
-     * entry of the same name in `workerVars` takes precedence — the instance
+     * entry of the same name in `workerVars` takes precedence: the instance
      * pinning a value outranks the module deriving one.
      */
     deployIdVar: z.string().optional(),
@@ -650,14 +650,14 @@ export const cloudflareModule = defineModule({
      * gradual default. Set true whenever the image matters at deploy time.
      * No-op for asset-only Workers.
      *
-     * WHAT IT DOES NOT DO — and the reason this paragraph exists — is replace a
+     * WHAT IT DOES NOT DO, and the reason this paragraph exists, is replace a
      * RUNNING instance. It rolls the application to a new version; a single
      * always-warm, DO-bound instance is not drained by that rollout, and keeps
      * serving the old image until it idle-sleeps, which under sustained traffic
      * is never. Observed on walgit's 0.16.1 deploy (2026-09-14): the
      * application moved to v51 with a new image, the rollout reported
      * `completed`, and the instance answering git was the one started an hour
-     * earlier — the fix in that release was not live.
+     * earlier; the fix in that release was not live.
      *
      * It also has nothing to roll for a deploy that changes only vars: no new
      * image, no new container version.
@@ -667,8 +667,8 @@ export const cloudflareModule = defineModule({
      * has one to do.
      *
      * `default` SCHEDULING POLICY ONLY. A container application under the
-     * `durable_object` policy has no rollouts at all — its Durable Object
-     * picks an image from `ctx.container.images` each time it starts one —
+     * `durable_object` policy has no rollouts at all (its Durable Object
+     * picks an image from `ctx.container.images` each time it starts one),
      * and wrangler (4.147) accepts the flag on such a Worker and applies it to
      * the `default`-policy applications alone, skipping the others without a
      * word. So it is harmless to leave set across a migration between the two
@@ -680,7 +680,7 @@ export const cloudflareModule = defineModule({
      * Wrangler named environment (`--env <name>`). When set, deploy targets the
      * matching `env.<name>` block in the package's wrangler.jsonc, so a
      * non-production zbc environment (e.g. `preview`) can ship a DISTINCT worker
-     * (own name/domain/bindings) from the same package — without a separate
+     * (own name/domain/bindings) from the same package, without a separate
      * wrangler config. Omit for the top-level (production) worker.
      *
      * The secret push follows only when `workerName` is NOT set: with both,
@@ -688,7 +688,7 @@ export const cloudflareModule = defineModule({
      * `<workerName>-<wranglerEnv>` script (see step 4 of `apply`), so `--name`
      * is passed alone and the push resolves the TOP-LEVEL wrangler config. An
      * `env.<name>` block that overrides `account_id` is therefore not honoured
-     * on the push — put per-environment accounts in the instance's `accountId`.
+     * on the push: put per-environment accounts in the instance's `accountId`.
      */
     wranglerEnv: z.string().optional(),
     /**
@@ -708,7 +708,7 @@ export const cloudflareModule = defineModule({
      * It lives in instance config rather than wrangler.jsonc, and that is the
      * whole point. Preview PRs deploy the SAME wrangler.jsonc under a
      * per-PR `workerName`, so a route declared in the file would be claimed by
-     * every preview deploy too — and a Cloudflare route is unique per zone, so
+     * every preview deploy too, and a Cloudflare route is unique per zone, so
      * the most recently deployed PR would take production's traffic, silently
      * and with no error anywhere. A preview instance omits `routes` and keeps
      * its `*.workers.dev` URL.
@@ -776,7 +776,7 @@ export const cloudflareModule = defineModule({
     // 2. Resolve every workerVars/workerSecrets entry BEFORE deploy so a bad
     //    reference (unknown import, missing output/secret) fails fast, without
     //    leaving a deployed-but-unconfigured worker. `resolveWorkerValue` is
-    //    pure — only the wrangler pushes below have side effects. --var values
+    //    pure: only the wrangler pushes below have side effects. --var values
     //    additionally ship as part of `wrangler deploy` itself (not a follow-up
     //    call); secrets are pushed after deploy (step 4) since the script must
     //    exist first.
@@ -846,7 +846,7 @@ export const cloudflareModule = defineModule({
       if (generatedConfig) fs.rmSync(generatedConfig, { force: true })
     }
     // Success theater guard: wrangler can exit 0 without actually deploying
-    // (the --bun incident above). Require the deploy confirmation line — and
+    // (the --bun incident above). Require the deploy confirmation line, and
     // capture the deployed script name from it for the workerName output.
     const deployedMatch = out.match(/Deployed\s+(\S+)\s+triggers/)
     if (!deployedMatch) {
@@ -862,7 +862,7 @@ export const cloudflareModule = defineModule({
     // empty the moment an app gets a real hostname.
     const urlMatch = out.match(/https:\/\/[^\s"',]+\.workers\.dev[^\s"',]*/)
     const deployUrl = urlMatch?.[0] ?? routeUrl(config.routes)
-    console.log(`  Deployed: ${deployUrl || '(URL not parsed — see wrangler output)'}`)
+    console.log(`  Deployed: ${deployUrl || '(URL not parsed; see wrangler output)'}`)
 
     // 4. Push Worker secrets (after deploy: the script must exist first).
     //    Already resolved in step 2, so a misconfigured reference never reaches
@@ -871,9 +871,9 @@ export const cloudflareModule = defineModule({
     for (const { name, value } of resolvedSecrets) {
       // --name and --env are mutually exclusive HERE, unlike on deploy: the
       // secret commands resolve their target through wrangler's
-      // `getLegacyScriptName`, which CONCATENATES the two —
+      // `getLegacyScriptName`, which CONCATENATES the two:
       //   args.name && args.env ? `${args.name}-${args.env}` : args.name ?? config.name
-      // — so passing both pushed every secret to `<workerName>-<wranglerEnv>`,
+      // so passing both pushed every secret to `<workerName>-<wranglerEnv>`,
       // a script no deploy ever created. `secret put` then creates that name as
       // a DRAFT worker and exits 0, which is why it went unnoticed in
       // production twice. `--name` names the script outright, so it wins.
@@ -882,7 +882,7 @@ export const cloudflareModule = defineModule({
       else if (config.wranglerEnv) secretArgs.push('--env', config.wranglerEnv)
       const secretOut = wrangler(workdir, secretArgs, env, value)
       // Same success-theater guard as the deploy above, for the same reason:
-      // `secret put` exits 0 whether or not the script it targeted existed —
+      // `secret put` exits 0 whether or not the script it targeted existed:
       // when it did not, wrangler CREATES it as a draft worker and reports
       // success. The exit code therefore says nothing about where the secret
       // landed; wrangler's own two lines do. (The value is never echoed by
@@ -896,7 +896,7 @@ export const cloudflareModule = defineModule({
       // deploy just confirmed. Two deliberate narrowings, both to fail only on
       // the real thing: checked only when the line is present (a wrangler that
       // stops printing it loses the check rather than failing every apply), and
-      // only when `workerName` pins the script outright — without it the name
+      // only when `workerName` pins the script outright: without it the name
       // comes from the wrangler config, which is free to decorate it per
       // environment, and this would start reading as a mismatch.
       const targetMatch = config.workerName
@@ -941,9 +941,9 @@ export const cloudflareModule = defineModule({
   async destroy(config, ctx) {
     // Resolved exactly the way `apply` resolves it. The engine applies the
     // referenced instance on demand when a destroy asks for its output, so the
-    // twenty lines that used to live here — a swallowed catch around the
+    // twenty lines that used to live here (a swallowed catch around the
     // reference and a silent fall back to secrets.yaml, because destroy was
-    // handed `imports: {}` — say nothing this line does not.
+    // handed `imports: {}`) say nothing this line does not.
     const apiToken = config.apiToken
       ? ctx.output(config.apiToken, 'apiToken')
       : ctx.secret('CLOUDFLARE_API_TOKEN')
@@ -956,8 +956,8 @@ export const cloudflareModule = defineModule({
     // `wrangler delete` removes the Worker (and its DO/container). Non-fatal if
     // already gone. --env / --name target the same worker `apply` deployed
     // (named environment and/or per-PR preview name). Both flags together are
-    // safe HERE, unlike on the secret push: `getLegacyScriptName` — the helper
-    // that concatenates them — is called only by wrangler's `secret` family
+    // safe HERE, unlike on the secret push: `getLegacyScriptName`, the helper
+    // that concatenates them, is called only by wrangler's `secret` family
     // (`put`/`delete`/`list`/`bulk` and their `versions secret` twins; verified
     // by reading wrangler 4.129.0's bundle), never by `deploy` or `delete`.
     try {

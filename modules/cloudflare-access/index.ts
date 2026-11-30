@@ -3,7 +3,7 @@ import { defineModule } from '../../src/define-module'
 import type { ApplyContext } from '../../src/types'
 import { cf } from '../cloudflare-api'
 
-// cloudflare-access — a Zero Trust application and the list of principals that
+// cloudflare-access: a Zero Trust application and the list of principals that
 // may reach it, as repo state instead of dashboard state.
 //
 // What this exists for: `cloudflare-tunnel` puts a hostname on the internet,
@@ -14,7 +14,7 @@ import { cf } from '../cloudflare-api'
 // ── TWO KINDS OF PRINCIPAL, AND THEY DO NOT SHARE A POLICY ────────────────
 // A person is admitted by their address, on a policy whose decision is `allow`.
 // A machine is admitted by a service token, on a policy whose decision is
-// `non_identity` — Service Auth in the dashboard. The two are NOT
+// `non_identity` (Service Auth in the dashboard). The two are NOT
 // interchangeable: an `allow` policy demands an identity, so a service token on
 // one is admitted by nothing while the policy looks perfectly configured, and
 // an address on a `non_identity` policy is the mirror of that.
@@ -22,7 +22,7 @@ import { cf } from '../cloudflare-api'
 // So each declared policy is compared against its OWN idea of a match, and this
 // is the property most easily lost by a later edit. Declaring a service-token
 // policy makes a non-address rule a legitimate thing for SOME policy to carry,
-// and the cheap way to permit that is to loosen the check for all of them —
+// and the cheap way to permit that is to loosen the check for all of them,
 // which would let an `everyone` rule sit beside the addresses on the people
 // policy and read as unchanged. `planPolicies` is the seam that keeps it, and
 // `index.test.ts` fails if anybody widens it.
@@ -65,7 +65,7 @@ import { cf } from '../cloudflare-api'
 //
 // ── The service token secret is NOT rolled on every apply ─────────────────
 // `cloudflare-token` rolls its value every apply and persists nothing, which is
-// the better discipline — a minted value that lives only in memory cannot go
+// the better discipline: a minted value that lives only in memory cannot go
 // stale in a file somewhere. That does NOT work here, and the asymmetry looks
 // like an oversight otherwise. A Cloudflare API token's consumer is this apply.
 // An Access service token's consumer is somebody ELSE, deployed from a
@@ -136,7 +136,7 @@ const configSchema = z
      * one value its issuer and JWKS URL are both derived from and it must be
      * declared. A machine-only application verifies nothing and derives
      * nothing, so requiring the field there would make a consumer write down a
-     * value that plays no part — and a value nobody uses is a value nobody
+     * value that plays no part, and a value nobody uses is a value nobody
      * keeps right.
      *
      * When declared it is COMPARED against the live organisation and never
@@ -177,7 +177,7 @@ const configSchema = z
      * Undeclared providers are REPORTED, never removed. Not laziness: the
      * `cloudflare` provider beside this one is how an operator signs in, and a
      * converge loop that removed it on sight would lock out the person running
-     * the apply — across every application in the account, not just this one.
+     * the apply, across every application in the account, not just this one.
      */
     identityProviders: z.array(z.enum(['onetimepin'])).default([]),
     /** The application's display name in the dashboard. */
@@ -193,7 +193,7 @@ const configSchema = z
      * Who may sign in. Lowercased and de-duplicated so the diff is about people
      * rather than about capitalisation.
      *
-     * Empty means NO people policy is declared at all — not an empty one, which
+     * Empty means NO people policy is declared at all, not an empty one, which
      * would be a policy admitting nobody sitting on the application waiting for
      * somebody to fill it in. An application that then has one anyway is drift
      * and is reported.
@@ -267,7 +267,7 @@ const configSchema = z
     /**
      * The Service Auth policy this module owns, by name.
      *
-     * Defaulted rather than required, and the default is computed — see
+     * Defaulted rather than required, and the default is computed; see
      * `serviceTokenPolicyNameFor`. A minted token names its own policy exactly
      * as the module this replaces did, so a consumer migrating finds its
      * existing policy and converges it instead of creating a second one beside
@@ -280,8 +280,8 @@ const configSchema = z
      *
      * DEFAULTS TO TRUE, which is Cloudflare's own default and therefore what
      * omitting the field has always meant. A PUT is a full replace, so "omit
-     * it" and "send the default" are the same act and there is no third option
-     * — which is why defaulting it to `false` (as this did until 2026-08-23)
+     * it" and "send the default" are the same act and there is no third option,
+     * which is why defaulting it to `false` (as this did until 2026-08-23)
      * made the first apply of every migrating consumer a change to live state.
      * An instance that wants the tile hidden says so.
      */
@@ -383,7 +383,7 @@ const configSchema = z
         code: z.ZodIssueCode.custom,
         path: ['emails'],
         message:
-          'this application declares no way in — no emails, no serviceTokens and no ' +
+          'this application declares no way in: no emails, no serviceTokens and no ' +
           'serviceTokenName. An application nobody can reach should be deleted rather than ' +
           'emptied; declare a principal or remove the instance.',
       })
@@ -392,7 +392,7 @@ const configSchema = z
     // The rename PUT must carry `auth_domain` (Cloudflare has no PATCH for the
     // resource), and what makes echoing it safe is that the value has already
     // been compared against a declared one. With nothing declared there is
-    // nothing to compare, so the write would be CHOOSING the issuer — the exact
+    // nothing to compare, so the write would be CHOOSING the issuer: the exact
     // failure the comparison exists to prevent.
     if (config.orgName !== undefined && config.teamDomain === undefined) {
       ctx.addIssue({
@@ -753,7 +753,7 @@ function planOne(declared: DeclaredPolicy, mine: AccessPolicy | undefined): Poli
   //
   // KNOWN LIMIT, stated rather than left to be discovered. Cloudflare OMITS the
   // field on a policy that inherits the application's, and an absent field is
-  // read here as "not drift" — so a policy that has been reset to inherit is
+  // read here as "not drift", so a policy that has been reset to inherit is
   // indistinguishable from one that never declared a duration. Reading the
   // absence as a mismatch is the worse trade: it makes every apply a rewrite,
   // and a converge that always writes is one whose drift lines nobody reads.
@@ -844,7 +844,7 @@ export function normalizeDomain(domain: string): string {
  * policy `"<serviceTokenName> service token"`, so a consumer moving to this one
  * finds its existing policy under the same name and converges it. A constant
  * default would create a second policy beside the live one and report the live
- * one as drift — on the application it is currently the only way into.
+ * one as drift, on the application it is currently the only way into.
  */
 export function serviceTokenPolicyNameFor(config: {
   serviceTokenName?: string
@@ -888,15 +888,15 @@ export function appBody(config: {
  * for tests.
  *
  * ⚠️ EVERY KEY THE BODY CARRIES, and that is the whole point rather than a
- * detail. Until 2026-08-23 this comparison was three hand-listed fields — name,
- * domain, session duration — defended by a comment arguing that the module
+ * detail. Until 2026-08-23 this comparison was three hand-listed fields (name,
+ * domain, session duration), defended by a comment arguing that the module
  * "declares more of the application than it can read back reliably", so a
  * re-apply "reports honestly without silently accepting drift in a field nobody
  * looked at".
  *
  * That rationale is sound and it covers the wrong case. It defends not
  * comparing a field THE DASHBOARD might have changed. It says nothing about a
- * field THIS MODULE writes from its own default on every single apply — which
+ * field THIS MODULE writes from its own default on every single apply, which
  * is not drift being accepted, it is a change being made and not reported. A
  * correct-sounding rationale covering the wrong case is harder to spot than no
  * rationale, and this one hid `app_launcher_visible` flipping a live
@@ -936,10 +936,10 @@ export function appDiffers(
  *
  * DECLARED AND UNDECLARED BOTH, because the question this answers is "can a
  * person sign in", not "what did this instance declare". Reporting only the
- * declared set meant that an instance declaring none — the recommended
+ * declared set meant that an instance declaring none (the recommended
  * configuration when the organisation already offers what is needed, since
  * declaring one converges nothing and needs write access over state every other
- * application in the account shares — printed "nobody can sign in" three lines
+ * application in the account shares) printed "nobody can sign in" three lines
  * under its own report that two providers were offered and kept.
  *
  * The empty case still says nobody can, and that half is not incidental: an
@@ -1163,7 +1163,7 @@ export const cloudflareAccessModule = defineModule({
     serviceTokenIds: z.array(z.string()),
     /** The token this module MINTS, if one is declared. Empty otherwise. */
     serviceTokenId: z.string(),
-    /** Safe to output — the id is not a secret. */
+    /** Safe to output: the id is not a secret. */
     clientId: z.string(),
     /**
      * Always false: an apply creates no service token (the `mint` action does).
@@ -1219,7 +1219,7 @@ export const cloudflareAccessModule = defineModule({
       const normalized = live.toLowerCase()
       if (config.teamDomain === undefined) {
         console.log(
-          `  Zero Trust organisation: ${normalized || '(no team domain)'} — this instance ` +
+          `  Zero Trust organisation: ${normalized || '(no team domain)'}; this instance ` +
             `declares no teamDomain, so nothing is compared. Declare it if anything verifies ` +
             `an Access assertion issued by this organisation.`,
         )
@@ -1311,7 +1311,7 @@ export const cloudflareAccessModule = defineModule({
     //    extra provider is NOT an open door the way an extra allow policy is,
     //    because the policies still decide who gets through; it is a way to
     //    authenticate that nobody wrote down, which is worth a line and not
-    //    worth a deletion — least of all a deletion that reaches every other
+    //    worth a deletion, least of all a deletion that reaches every other
     //    application in the account.
     const identityProviders: string[] = []
     const undeclaredIdps: string[] = []
@@ -1390,7 +1390,7 @@ export const cloudflareAccessModule = defineModule({
       // ALWAYS a PUT, even when everything agrees: a converge that skips the
       // write leaves whatever the dashboard did to the fields this module owns.
       // What it reports is now derived from the body it is about to send, so
-      // every field it writes is a field it compares — see `appDiffers` for why
+      // every field it writes is a field it compares; see `appDiffers` for why
       // the previous three-field subset was worse than no comparison.
       const differing = appDiffers(body, found.app as unknown as Record<string, unknown>)
       appChanged = differing.length > 0
@@ -1398,7 +1398,7 @@ export const cloudflareAccessModule = defineModule({
       console.log(
         `  Converged Access application "${config.name}" on ${domain} (${app.id}, matched by ` +
           `${found.by})` +
-          (appChanged ? ` — changed ${differing.join(', ')}` : ''),
+          (appChanged ? `; changed ${differing.join(', ')}` : ''),
       )
     } else {
       app = await cf<CfApp>(token, 'POST', `${account}/access/apps`, body)

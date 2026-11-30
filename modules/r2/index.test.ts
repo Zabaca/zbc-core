@@ -7,7 +7,7 @@ import { r2Module } from './index'
  * was nothing to notice that the copy and the seam had drifted.
  *
  * These drive the REAL apply/destroy against a stubbed `globalThis.fetch`, so
- * what is asserted is what reached the API — a converge that creates nothing
+ * what is asserted is what reached the API: a converge that creates nothing
  * when the bucket is already there, a create when it is not, the scope hint on
  * a 10000, and a destroy that reports rather than throws.
  */
@@ -59,7 +59,7 @@ const creates = (calls: RecordedCall[]) =>
   calls.filter((c) => c.method === 'POST' && c.path.endsWith('/r2/buckets'))
 
 describe('apply converges', () => {
-  test('an existing bucket is left alone — no create, no delete', async () => {
+  test('an existing bucket is left alone: no create, no delete', async () => {
     const calls = installFetchStub({ buckets: ['proj-prod', 'other'] })
     const out = await r2Module.apply(config(), CTX)
 
@@ -115,7 +115,7 @@ describe('destroy', () => {
 
   test('an absent (or non-empty) bucket is reported, not thrown', async () => {
     // A throw here would abort the rest of a `zbc destroy`, and the most common
-    // cause — a bucket that still has objects — is something an operator has to
+    // cause (a bucket that still has objects) is something an operator has to
     // read about rather than have retried.
     installFetchStub({
       override: (method) =>

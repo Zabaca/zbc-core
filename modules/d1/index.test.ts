@@ -135,7 +135,7 @@ describe('schema convergence', () => {
     expect(sql(calls)).toEqual(['ALTER TABLE users ADD COLUMN nickname TEXT'])
   })
 
-  test('a column that is already there is the success case — SQLite has no ADD COLUMN IF NOT EXISTS', async () => {
+  test('a column that is already there is the success case: SQLite has no ADD COLUMN IF NOT EXISTS', async () => {
     installFetchStub({
       databases: [['proj-prod', 'uuid-1']],
       override: (method, path) =>
@@ -219,7 +219,7 @@ describe('destroy', () => {
     expect(calls.filter((c) => c.method === 'DELETE')).toHaveLength(0)
   })
 
-  test('a lookup that FAILS still throws — only the delete itself is forgiven', async () => {
+  test('a lookup that FAILS still throws; only the delete itself is forgiven', async () => {
     // Reporting "already gone" off the back of a 403 is the failure mode this
     // pins: the database is still there, and `zbc destroy` moved on.
     installFetchStub({

@@ -4,7 +4,7 @@ export type ApplyFn<TConfig, TOutputs> = (config: TConfig, ctx: ApplyContext) =>
 
 export type DestroyFn<TConfig> = (config: TConfig, ctx: ApplyContext) => Promise<void>
 
-/** An action's body. Same context as `apply`; no outputs — see `ActionDeclaration`. */
+/** An action's body. Same context as `apply`; no outputs (see `ActionDeclaration`). */
 export type ActionFn<TConfig> = (config: TConfig, ctx: ApplyContext) => Promise<void>
 
 /**
@@ -13,28 +13,28 @@ export type ActionFn<TConfig> = (config: TConfig, ctx: ApplyContext) => Promise<
  * `apply` converges and must be safe to re-run; `destroy` tears the instance
  * down. Buying a domain is neither. varnick's `client-domain` proves what the
  * absence costs: its `apply` does one GET, hard-halts and prints a command,
- * while the purchase — least-privilege ephemeral registrar token, a 15-minute
+ * while the purchase (least-privilege ephemeral registrar token, a 15-minute
  * `expires_on` dead-man switch, a `finally` delete that shouts a curl command
- * if the delete fails — lives in a `purchase.ts` that `index.ts` imports from
+ * if the delete fails) lives in a `purchase.ts` that `index.ts` imports from
  * nowhere, behind a closure test asserting the import does not exist. All of
  * that care is invisible to zbc, and the graph, the secrets and the imports are
  * not there either.
  *
  * An action is never run by `zbc apply` or `zbc destroy`, only by
  * `zbc run <env> <instance> <action>`. Read its imports through `ctx.output` /
- * `ctx.outputValue` — never `ctx.imports`, which outside an apply pass holds
+ * `ctx.outputValue`, never `ctx.imports`, which outside an apply pass holds
  * only what is applied already. A non-`irreversible` action's body may be
  * RE-ENTERED once per import it turns out to need, so resolve everything you
  * read before the first side effect; an `irreversible` one is never re-entered,
  * because the engine applies its imports before it starts. It returns nothing: an instance's
  * outputs are its `apply`'s, and an action that wanted to change them would be
- * converging — which is `apply`'s job.
+ * converging, which is `apply`'s job.
  */
 export interface ActionDeclaration<TConfig> {
   /** One line, shown by `zbc run <env> <instance>` and `zbc list`. */
   description: string
   /**
-   * This action cannot be undone by running something else — it spends money,
+   * This action cannot be undone by running something else: it spends money,
    * registers a name, sends mail. `zbc run` refuses it without `--yes`.
    */
   irreversible?: boolean
@@ -44,7 +44,7 @@ export interface ActionDeclaration<TConfig> {
 /**
  * The proof that a just-created resource is USABLE, not merely created.
  *
- * Throwing — or returning `false` — means "not ready yet", and the engine
+ * Throwing, or returning `false`, means "not ready yet", and the engine
  * retries. Nothing here can tell a transient refusal from a permanent one, and
  * neither could the four hand-rolled loops this replaced: the budget expiring
  * is what turns one into the other.
@@ -59,13 +59,13 @@ export type ReadyFn<TConfig, TOutputs> = (
  * What a module declares to say "created is not the same as usable here".
  *
  * Every provider in the consumer survey returns success from a create call
- * before the created thing works — a fresh GCP service account 404s its own
+ * before the created thing works: a fresh GCP service account 404s its own
  * keys endpoint, a fresh Cloudflare token is refused by the very scope it was
  * granted, a fresh Tailscale device reports no state at all. Four consumers
  * each wrote a retry loop inside their module because there was nowhere
  * reusable to put one.
  *
- * The reusable place is not a retry helper — everyone could write that. It is
+ * The reusable place is not a retry helper; everyone could write that. It is
  * this declaration plus the engine's rule about it: an instance's outputs do
  * not cross an `imports` edge until the probe succeeds. Which is also why the
  * probe is the MODULE's and not the engine's: leeandco measured
@@ -76,7 +76,7 @@ export type ReadyFn<TConfig, TOutputs> = (
  */
 export interface ReadinessDeclaration<TConfig, TOutputs> {
   /**
-   * What a passing probe proves, phrased as a claim — e.g. "the minted token
+   * What a passing probe proves, phrased as a claim, e.g. "the minted token
    * can exercise the read permissions it was granted". It is the whole of the
    * timeout error's diagnostic value: the operator needs to know which
    * capability was still being refused, not that "something" timed out.
@@ -92,7 +92,7 @@ export interface ReadinessDeclaration<TConfig, TOutputs> {
 /**
  * The three raw fields a caller has to supply. `defineModule` turns one of
  * these into a full `ApplyContext` before the module body sees it (see
- * `context.ts`), which is why the engine — and a test — may hand `apply` a
+ * `context.ts`), which is why the engine, and a test, may hand `apply` a
  * plain object and the module still gets `secret()` and `output()`.
  */
 /** Where `ctx.storeSecret` writes when it is not this environment's own file. */
@@ -121,7 +121,7 @@ export interface OutputRef {
 
 export interface SecretOptions {
   /**
-   * What wanted the secret, for the error message — e.g.
+   * What wanted the secret, for the error message, e.g.
    * `flySecrets entry "WALGIT_S3_ACCESS_KEY_ID"`. With an alias the env var
    * name and the secrets.yaml key are different strings, and a message naming
    * only one sends the reader to the wrong file.
@@ -129,14 +129,14 @@ export interface SecretOptions {
   field?: string
   /**
    * Presence is the contract rather than non-emptiness. An intentionally blank
-   * placeholder — `KEY:` with no value, or `KEY: ""` — lets a script no-op the
+   * placeholder (`KEY:` with no value, or `KEY: ""`) lets a script no-op the
    * step it gates until the real value is filled in.
    */
   allowBlank?: boolean
 }
 
 export interface OutputOptions {
-  /** Accept an emitted empty string — for outputs where "nothing to do" is a real answer. */
+  /** Accept an emitted empty string, for outputs where "nothing to do" is a real answer. */
   allowBlank?: boolean
 }
 
@@ -159,11 +159,11 @@ export interface ApplyContext extends ApplyContextInput {
    * An imported instance's output. Throws naming `field` when the ref is
    * incomplete, when the instance is not among this instance's imports, or
    * when it does not emit that output. `allowBlank` accepts an emitted empty
-   * string — "nothing to do" is a real answer for some outputs.
+   * string: "nothing to do" is a real answer for some outputs.
    */
   output(ref: OutputRef, field: string, opts?: OutputOptions): string
   /**
-   * The same import, without the string rule — for an output whose shape is
+   * The same import, without the string rule, for an output whose shape is
    * the point (`nameServers: string[]`). Absence fails identically; `0`,
    * `false` and `''` are values, so there is no `allowBlank`.
    *
@@ -202,7 +202,7 @@ export interface ApplyContext extends ApplyContextInput {
 /**
  * The shape `defineModule` publishes: it accepts the raw three fields, because
  * it normalizes them itself. A caller holding a full `ApplyContext` may pass
- * that instead — it is already one of these.
+ * that instead: it is already one of these.
  */
 export type BoundApplyFn<TConfig, TOutputs> = (
   config: TConfig,
@@ -216,12 +216,12 @@ export type BoundDestroyFn<TConfig> = (config: TConfig, ctx: ApplyContextInput) 
  *
  * `probe` is declared as a METHOD rather than as a function-typed property, and
  * that is load-bearing rather than stylistic. `TOutputs` reaches every other
- * member of `ModuleDefinition` in an output position — `outputsSchema`,
- * `apply`'s return — which leaves `ModuleDefinition<any, X>` covariant in it, so
+ * member of `ModuleDefinition` in an output position (`outputsSchema`,
+ * `apply`'s return), which leaves `ModuleDefinition<any, X>` covariant in it, so
  * a `ModuleInstance<ZodObject<{bucketName}>>` is assignable to the
  * `ModuleInstance<z.ZodType>` that `imports` is typed as. `probe` is the first
  * member to take `TOutputs` as a PARAMETER, and under `strictFunctionTypes` one
- * contravariant occurrence makes the whole type invariant — which broke every
+ * contravariant occurrence makes the whole type invariant, which broke every
  * `imports: [r2Bucket]` in `packages/infra/environments/`, six files that never
  * mention readiness.
  *
@@ -245,14 +245,14 @@ export interface BoundAction<TConfig> extends Omit<ActionDeclaration<TConfig>, '
 /**
  * When a credential is replaced, and therefore who is allowed to hold it.
  *
- * The axis the consumer survey actually found is not ephemeral-vs-long-lived —
+ * The axis the consumer survey actually found is not ephemeral-vs-long-lived;
  * it is WHO CONSUMES the credential:
  *
- * - `'each-apply'` — the apply itself consumes it. `cloudflare-token` rolls its
+ * - `'each-apply'`: the apply itself consumes it. `cloudflare-token` rolls its
  *   value on every apply and hands it to dependents in the same run; ceo's
  *   `gcp` mints a fresh service-account key each time. Rotation is free because
  *   nobody outside the run is holding the old one.
- * - `'never'` — someone OUTSIDE the apply holds it, on their own cadence.
+ * - `'never'`: someone OUTSIDE the apply holds it, on their own cadence.
  *   leeandco's `cloudflare-access-service-token` creates once, prints once and
  *   deliberately keeps the value out of `outputs`, because its consumer is an
  *   agent that would be silently broken by a roll. An instance of such a module
@@ -269,7 +269,7 @@ export interface SecretOutputDeclaration {
  *
  * Declaring one changes nothing about how it flows: `ctx.output` hands the
  * importing module the same string it always did, in memory. What it changes is
- * everywhere else — the engine redacts the value from the text it prints, and
+ * everywhere else: the engine redacts the value from the text it prints, and
  * writes `[redacted]` in its place in `zbc apply --json`. See
  * `src/engine/secret-outputs.ts` for the two leaks that motivated each.
  */
@@ -284,10 +284,10 @@ export interface ModuleDefinition<TConfig extends z.ZodType, TOutputs extends z.
   apply: BoundApplyFn<z.infer<TConfig>, z.infer<TOutputs>>
   destroy?: BoundDestroyFn<z.infer<TConfig>>
   /** See `ReadinessDeclaration`. Absent on every module that has no gap
-   * between "created" and "usable" — which is most of them, and they pay
+   * between "created" and "usable", which is most of them, and they pay
    * nothing for this. */
   ready?: BoundReadiness<z.infer<TConfig>, z.infer<TOutputs>>
-  /** Operator-invoked verbs, by name — see `ActionDeclaration`. Absent on
+  /** Operator-invoked verbs, by name; see `ActionDeclaration`. Absent on
    * almost every module, and a module that declares none pays nothing. */
   actions?: Record<string, BoundAction<z.infer<TConfig>>>
   /** See `SecretOutputs`. Absent on every module that emits no credential. */
@@ -300,7 +300,7 @@ export interface InstanceOptions<TConfig extends z.ZodType> {
   config: z.input<TConfig>
   imports?: ModuleInstance[]
   /**
-   * Destroy, then apply, on every `zbc apply` — a clean resource each run.
+   * Destroy, then apply, on every `zbc apply`: a clean resource each run.
    * Requires the module to define `destroy`; an ephemeral instance of a module
    * without one is refused before anything is applied.
    *
@@ -335,7 +335,7 @@ export interface ModuleInstance<TOutputs extends z.ZodType = z.ZodType> {
   moduleName: string
   config: unknown
   imports: ModuleInstance[]
-  /** See `InstanceOptions.ephemeral`. Always set — the engine reads it directly. */
+  /** See `InstanceOptions.ephemeral`. Always set: the engine reads it directly. */
   ephemeral: boolean
   /**
    * See `InstanceOptions.retain`. Optional, unlike `ephemeral`: an instance

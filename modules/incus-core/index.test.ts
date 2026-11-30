@@ -93,7 +93,7 @@ describe('incusJson', () => {
 // declaration a `target`, and these two functions are the whole of what that
 // changes about a command line: which `incus` is invoked, and how a guest is
 // named to it. They live here rather than in `vm` because the answer must be
-// the same one everywhere — a module that reached the daemon its own way is
+// the same one everywhere: a module that reached the daemon its own way is
 // precisely the drift this directory exists to prevent.
 
 describe('incusCommand', () => {
@@ -109,7 +109,7 @@ describe('incusCommand', () => {
     // on the local form, it is what the root-owned unix socket requires; a
     // remote endpoint authenticates by client certificate as whoever holds the
     // key, and a remote command that still said `sudo` would work by accident
-    // on this box — where the invoking user has passwordless sudo — and fail
+    // on this box (where the invoking user has passwordless sudo) and fail
     // on every machine that is the actual point of the feature.
     expect(incusCommand({ remote: 'build-host' })).toBe('incus')
   })
@@ -133,7 +133,7 @@ describe('guestRef', () => {
   test('a guest on a remote carries the remote, or the command hits the wrong daemon', () => {
     // The silent half of the substitution. `incus --project zabaca start
     // dev-ws` is a valid command that runs against the LOCAL daemon,
-    // because an unqualified name means the default remote — so a call site
+    // because an unqualified name means the default remote, so a call site
     // that applied the invocation and forgot the name would act on the wrong
     // machine and report success.
     expect(guestRef({ remote: 'build-host' }, 'dev-ws')).toBe('build-host:dev-ws')
@@ -151,7 +151,7 @@ describe('guestRef', () => {
   })
 })
 
-describe('EXPIRY_EXPRESSION — what incus itself accepts', () => {
+describe('EXPIRY_EXPRESSION: what incus itself accepts', () => {
   // Anchored to the binary, not to a man page: `incusd` 6.0.0 on this box holds
   // exactly one `^(\d+)(S|M|H|d|w|m|y)$` and one `Invalid expiry expression`,
   // and a `config set core.remote_token_expiry zzz` is rejected with that
@@ -177,7 +177,7 @@ describe('EXPIRY_EXPRESSION — what incus itself accepts', () => {
   })
 })
 
-describe('namesAnExpiry — whether what the daemon reports is a real deadline', () => {
+describe('namesAnExpiry: whether what the daemon reports is a real deadline', () => {
   test('a positive count in a unit incus accepts is one', () => {
     for (const value of ['1H', '30S', '  1H\n', '10d'])
       expect(namesAnExpiry(value), JSON.stringify(value)).toBe(true)

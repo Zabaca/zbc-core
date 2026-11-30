@@ -15,7 +15,7 @@ import { z } from 'zod'
  *
  * These used to be seventeen copies (`ctx.secrets['X']` + a throw) and six
  * (`ctx.imports[from]?.[output]` + two throws), which is how they came to
- * disagree about what "absent" means — `!value` calls an empty string missing,
+ * disagree about what "absent" means: `!value` calls an empty string missing,
  * `=== undefined` does not, and both spellings shipped.
  */
 describe('secret', () => {
@@ -29,7 +29,7 @@ describe('secret', () => {
     expect(() => resolveSecret(secrets, 'NOPE')).toThrow(/"NOPE".*secrets\.yaml/)
   })
 
-  test('`field` names what wanted it — with an alias the two spellings differ', () => {
+  test('`field` names what wanted it; with an alias the two spellings differ', () => {
     expect(() =>
       resolveSecret(secrets, 'NOPE', { field: 'flySecrets entry "WALGIT_S3_ACCESS_KEY_ID"' }),
     ).toThrow(/WALGIT_S3_ACCESS_KEY_ID.*NOPE/)
@@ -75,16 +75,16 @@ describe('output', () => {
 
   test('a non-string output is not coerced, and the message says what it is instead', () => {
     // "doesn't emit it" sent the reader to the emitting module to add an output
-    // it already emits. The fix is at the READING end — `outputValue`.
+    // it already emits. The fix is at the READING end: `outputValue`.
     expect(() => resolveOutput({ from: 'n', output: 'count' }, { n: { count: 3 } }, 'f')).toThrow(
-      /f references output "count" on instance "n", which emits a number, not a string — read it with ctx\.outputValue/,
+      /f references output "count" on instance "n", which emits a number, not a string; read it with ctx\.outputValue/,
     )
   })
 })
 
 describe('outputValue', () => {
   // varnick's `client-account` emits `nameServers: string[]` annotated "Ticket
-  // 05 consumes this" — and could not hand it across an imports edge at all.
+  // 05 consumes this", and could not hand it across an imports edge at all.
   const imports = { acct: { nameServers: ['a.ns.example', 'b.ns.example'], zero: 0, none: null } }
 
   test('returns a non-string output whole', () => {
@@ -182,7 +182,7 @@ describe('ensureApplyContext', () => {
 })
 
 /**
- * The normalization is what lets the engine — and a module's own test — hand
+ * The normalization is what lets the engine, and a module's own test, hand
  * `apply` the three raw fields and have the body still find the two rules.
  * Asserted through `defineModule` rather than through `ensureApplyContext`,
  * because it is `defineModule` doing it that every module in core relies on.

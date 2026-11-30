@@ -4,8 +4,8 @@ import { certsToRequest, machineCount, machinesConverged, resolveFlyValue } from
 /**
  * The four sentences flyctl uses to say "the machines are up".
  *
- * The guard this covers knew three of them. The fourth — the rolling-update
- * line — is what every deploy after an app's first one prints, so the guard
+ * The guard this covers knew three of them. The fourth (the rolling-update
+ * line) is what every deploy after an app's first one prints, so the guard
  * was green exactly until walgit was deployed a second time, then red on a
  * deploy that had converged. The transcripts below are copied from real
  * flyctl output rather than paraphrased, because a paraphrase would have
@@ -58,7 +58,7 @@ Visit your newly deployed app at https://zbc-walgit.fly.dev/`),
  * `WALGIT_S3_ACCESS_KEY_ID`; the R2 credential it needs is filed under
  * `WAREHOUSE_R2_ACCESS_KEY_ID`, because Cloudflare derives one S3 credential
  * per API token and both apps share the account's. Without the alias the only
- * way to bridge those is a second copy of the credential under a second name —
+ * way to bridge those is a second copy of the credential under a second name,
  * which stays correct exactly until someone rotates one of them.
  */
 describe('resolveFlyValue', () => {
@@ -111,7 +111,7 @@ describe('resolveFlyValue', () => {
 /**
  * Real `fly certs list` output. The header row matters: its first field is
  * "Host", which must not be mistaken for a hostname that already has a
- * certificate — a made-up sample without one would let that bug through.
+ * certificate; a made-up sample without one would let that bug through.
  */
 const CERTS_LIST = `Host                    Added                    Status
 git.zabaca.com          2026-08-28T22:00:00Z     Ready

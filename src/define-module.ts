@@ -18,22 +18,22 @@ interface DefineModuleOptions<TConfig extends z.ZodType, TOutputs extends z.ZodT
   outputs: TOutputs
   apply: ApplyFn<z.infer<TConfig>, z.infer<TOutputs>>
   destroy?: DestroyFn<z.infer<TConfig>>
-  /** What proves the applied resource is usable — see `ReadinessDeclaration`. */
+  /** What proves the applied resource is usable; see `ReadinessDeclaration`. */
   ready?: ReadinessDeclaration<z.infer<TConfig>, z.infer<TOutputs>>
-  /** Operator-invoked verbs, by name — see `ActionDeclaration`. */
+  /** Operator-invoked verbs, by name; see `ActionDeclaration`. */
   actions?: Record<string, ActionDeclaration<z.infer<TConfig>>>
-  /** Which outputs are credentials, and on what cadence — see `SecretOutputs`. */
+  /** Which outputs are credentials, and on what cadence; see `SecretOutputs`. */
   secretOutputs?: SecretOutputs<z.infer<TOutputs>>
 }
 
 /**
  * The four modules that declared `ephemeral` in their own config schema before
- * 0.14 — and therefore the only four for which `config: { ephemeral: true }` in
+ * 0.14, and therefore the only four for which `config: { ephemeral: true }` in
  * a consumer's checked-in instance file ever meant anything.
  *
  * The list is deliberately closed. Every other module's `z.object` STRIPPED an
- * `ephemeral` key, so a stray one — copy-pasted from the old README, which
- * documented the flag as a config field — was silently inert. Honouring it
+ * `ephemeral` key, so a stray one (copy-pasted from the old README, which
+ * documented the flag as a config field) was silently inert. Honouring it
  * everywhere would give that stray key teeth it never had: `wrangler delete
  * --force` against a live Worker on the next `zbc apply production`, or a hard
  * failure on a module that has no `destroy` at all.
@@ -45,7 +45,7 @@ const LEGACY_EPHEMERAL_MODULES = new Set(['turso', 'r2', 'fly', 'cloudflare-toke
  * schema. Three of the four modules above acted on it inline, with three
  * different failure policies; the fourth declared it and never read it. The
  * engine owns the rule now, but a consumer's checked-in preview instance files
- * still say `config: { ephemeral: true }` and `zbc update` must not break them —
+ * still say `config: { ephemeral: true }` and `zbc update` must not break them,
  * so that spelling keeps working for those four, with a deprecation line
  * printed by `zbc apply`.
  */
@@ -77,7 +77,7 @@ export function defineModule<TConfig extends z.ZodType, TOutputs extends z.ZodTy
     configSchema: opts.configSchema,
     outputsSchema: opts.outputs,
     // The context is normalized HERE rather than in the engine, so a module
-    // body may assume `ctx.secret`/`ctx.output` exist whoever called it — the
+    // body may assume `ctx.secret`/`ctx.output` exist whoever called it: the
     // engine, another module's test, a consumer's script. A caller that
     // already holds a full context (the destroy path's on-demand one) is
     // passed through untouched.

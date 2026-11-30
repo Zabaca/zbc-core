@@ -4,12 +4,12 @@ import { defineModule } from '../../src/define-module'
 import { CfError, cf } from '../cloudflare-api'
 
 /**
- * cloudflare-token — mints scoped Cloudflare API tokens from ONE root
+ * cloudflare-token: mints scoped Cloudflare API tokens from ONE root
  * credential, so per-purpose tokens (worker deploy, DNS, R2, email) never have
  * to be clicked together in the dashboard again.
  *
  * The root credential is an ACCOUNT-OWNED token (dash → Manage Account → API
- * Tokens) holding "Account API Tokens Write" — plus "Zone Read" if instances
+ * Tokens) holding "Account API Tokens Write", plus "Zone Read" if instances
  * name a zone in `zones` (an id needs none). It is the only Cloudflare secret at rest in secrets.yaml;
  * everything else is minted here and flows to dependents through imports.
  *
@@ -24,7 +24,7 @@ import { CfError, cf } from '../cloudflare-api'
  * value is ROLLED. Rolling on every apply is deliberate: minted values live
  * only in memory during the apply, are persisted nowhere, and rotation is a
  * free side effect. Corollary: never hand a minted token to a human for local
- * use — it dies on the next apply. Mint a separate named token for that.
+ * use: it dies on the next apply. Mint a separate named token for that.
  *
  * R2 S3 credentials are a pure derivation of a token (access key id = token
  * id, secret = SHA-256 hex of the value), so instances holding R2 permissions
@@ -33,12 +33,12 @@ import { CfError, cf } from '../cloudflare-api'
  * Permissions are configured by permission-group NAME (exact match against
  * `GET /accounts/{id}/tokens/permission_groups`, e.g. "Workers Scripts
  * Write"). Groups scoped `com.cloudflare.api.account.zone` land on a zone
- * policy — restricted to `zones` when given (a name is resolved via GET /zones; an id is not),
+ * policy, restricted to `zones` when given (a name is resolved via GET /zones; an id is not),
  * else all zones of the account. Account-scoped groups land on an account
  * policy. Unknown names/zones are hard errors before anything mutates.
  *
  * The REST envelope is `../cloudflare-api`'s, not this module's. The private
- * copy that lived here typed `errors` as `{message: string}` — the exact claim
+ * copy that lived here typed `errors` as `{message: string}`, the exact claim
  * the seam's header documents as false, and the reason a `{code, error}`
  * failure used to arrive as a bare `HTTP 403`. Note this module's token comes
  * from secrets.yaml rather than an import, so `resolveApiToken` does not apply
@@ -60,7 +60,7 @@ interface Policy {
 /**
  * Split resolved permission groups into an account policy and a zone policy.
  * Zone-scoped groups (scope `com.cloudflare.api.account.zone`) attach to the
- * given zone ids, or — with none given — to all zones of the account via the
+ * given zone ids, or, with none given, to all zones of the account via the
  * nested resource form. Pure; exported for tests.
  */
 export function buildPolicies(
@@ -117,7 +117,7 @@ export function deriveS3Credentials(
  * Read groups only, and that is the whole design. leeandco's token carried
  * `D1 Read` and `D1 Write` and was refused by D1 with error 10000 about five
  * seconds after it was minted; write does not imply read on Cloudflare, so a
- * write-only grant has no safe probe here — asking anyway would fail forever on
+ * write-only grant has no safe probe here: asking anyway would fail forever on
  * a token that is working perfectly. What is left for that case is
  * the account-owned token verify (see `readinessProbes`), which is a weaker claim,
  * honestly weaker: measured across three trials on 2026-08-15 it answered 200
@@ -128,13 +128,13 @@ export function deriveS3Credentials(
  * the zone ids this apply resolved are not in its outputs.
  *
  * Extending it is adding a line. A permission with no line simply contributes
- * no probe — the table is allowed to be incomplete, and never wrong.
+ * no probe: the table is allowed to be incomplete, and never wrong.
  */
 /*
  * A Map rather than an object literal, for one reason: a permission name is
  * untrusted input as far as this lookup is concerned, and `{}[name]` finds
  * `Object.prototype`'s keys. A permission called `constructor` would hit a real
- * function and probe a nonsense path — breaking the promise made just above,
+ * function and probe a nonsense path, breaking the promise made just above,
  * that a permission with no entry contributes no probe. A Map has no prototype
  * chain to fall through, and its `get` returns `undefined` honestly, which is
  * also what `noUncheckedIndexedAccess` wants to see checked.
@@ -151,7 +151,7 @@ const READ_PROBES = new Map<string, (accountId: string) => string>([
 /**
  * The calls that prove a minted token usable, given what it was granted.
  *
- * Falls back to verifying the token when nothing granted has a probe — the
+ * Falls back to verifying the token when nothing granted has a probe, the
  * weakest honest proof, and still better than none: it catches a token id the
  * API does not yet acknowledge. Pure; exported for tests.
  */
@@ -171,7 +171,7 @@ export function readinessProbes(
     : [{ permission: 'token authentication', path: `/accounts/${accountId}/tokens/verify` }]
 }
 
-/** Account-owned token with the given name, if any. Single page by design —
+/** Account-owned token with the given name, if any. Single page by design:
  * an account approaching 500 tokens has bigger problems than this lookup. */
 async function findTokenByName(
   rootToken: string,
@@ -189,9 +189,9 @@ async function findTokenByName(
 export const cloudflareTokenModule = defineModule({
   name: 'cloudflare-token',
   configSchema: z.object({
-    /** Cloudflare account id (not a secret — it's in every dashboard URL). */
+    /** Cloudflare account id (not a secret; it's in every dashboard URL). */
     accountId: z.string(),
-    /** Token name — the converge identity. One instance per name. */
+    /** Token name: the converge identity. One instance per name. */
     tokenName: z.string(),
     /**
      * Permission-group names, exactly as the CF API lists them (e.g. "Workers
@@ -221,7 +221,7 @@ export const cloudflareTokenModule = defineModule({
       .default([]),
     /**
      * Which secrets.yaml key holds the root credential this instance mints
-     * from. Defaults to CLOUDFLARE_ROOT_TOKEN — one name is enough until a repo
+     * from. Defaults to CLOUDFLARE_ROOT_TOKEN: one name is enough until a repo
      * has to mint into two Cloudflare accounts (its own and a client's), at
      * which point both roots live in the same environment under different keys
      * and each instance names the one it belongs to.
@@ -230,7 +230,7 @@ export const cloudflareTokenModule = defineModule({
   }),
   outputs: z.object({
     tokenId: z.string(),
-    /** The live token value. In memory only — rolled on every apply. */
+    /** The live token value. In memory only, rolled on every apply. */
     tokenValue: z.string(),
     /** R2 S3-compatible credentials derived from the token (meaningful only
      * when the token carries R2 permissions; harmless otherwise). */
@@ -241,7 +241,7 @@ export const cloudflareTokenModule = defineModule({
    * The two outputs that are credentials. `rotates: 'each-apply'` is this
    * module's whole discipline stated where the engine can act on it: the value
    * is rolled every apply, so it must reach its dependents in memory and land
-   * nowhere else — not in an error the engine prints, not in `zbc apply
+   * nowhere else: not in an error the engine prints, not in `zbc apply
    * --json`.
    *
    * `tokenId` and `s3AccessKeyId` are deliberately absent: an id names the
@@ -262,8 +262,8 @@ export const cloudflareTokenModule = defineModule({
       `/accounts/${config.accountId}/tokens/permission_groups`,
     )
     // A permission NAME can denote more than one group. Cloudflare publishes
-    // several of them twice — "Access: Apps and Policies Write" exists both
-    // account-scoped and zone-scoped — and `find` silently took whichever came
+    // several of them twice ("Access: Apps and Policies Write" exists both
+    // account-scoped and zone-scoped), and `find` silently took whichever came
     // first in the API's ordering. That produced a token holding the permission
     // at the WRONG resource level: granted on every zone, absent at the account,
     // so `POST /accounts/{id}/access/apps` answered 403 while the dashboard
@@ -271,7 +271,7 @@ export const cloudflareTokenModule = defineModule({
     //
     // Every match is granted. `buildPolicies` already splits them by scope, so
     // the account-scoped variant lands on the account policy and the zone-scoped
-    // one on the zone policy — which is exactly what picking that permission in
+    // one on the zone policy, which is exactly what picking that permission in
     // the dashboard does. Naming a permission means naming it wherever it lives;
     // there is no way for an instance to express "only the zone-scoped half",
     // and no case yet where that distinction was the intent.
@@ -351,7 +351,7 @@ export const cloudflareTokenModule = defineModule({
   /**
    * A minted Cloudflare token authenticates before it can act, and the window
    * is seconds wide. The engine holds this token's outputs at every `imports`
-   * edge until the probe below passes — so a dependent module's first call with
+   * edge until the probe below passes, so a dependent module's first call with
    * it is never the one that discovers this.
    *
    * The probe runs as the MINTED token, not as the root: the root's own

@@ -137,11 +137,11 @@ afterEach(() => {
   globalThis.fetch = realFetch
 })
 
-/** Fixtures go through the one helper, which owns their cleanup — see
+/** Fixtures go through the one helper, which owns their cleanup; see
  *  `scripts/tmp-fixture.ts` for the 169,000 stray directories that bought it. */
 // One root per file, removed in `afterAll`. The contributing repo hangs this
-// off a cross-run reaper its suite runner invokes — 169,000 stray directories
-// bought that discipline — and core's `bun test` has no runner to hang one off,
+// off a cross-run reaper its suite runner invokes (169,000 stray directories
+// bought that discipline), and core's `bun test` has no runner to hang one off,
 // so the promoted copy owns its own root instead. Every call site is unchanged.
 const ROOT = fs.mkdtempSync(path.join(os.tmpdir(), 'cf-tunnel-'))
 afterAll(() => fs.rmSync(ROOT, { recursive: true, force: true }))
@@ -214,7 +214,7 @@ describe('ingressDiffers', () => {
     expect(ingressDiffers(desired, actual)).toBe(true)
   })
 
-  test('reordered rules are drift — cloudflared takes the first match', () => {
+  test('reordered rules are drift: cloudflared takes the first match', () => {
     const two = buildIngress([
       { hostname: 'ws.cedarpad.com', path: '^/x$', service: 'http://127.0.0.1:4599' },
       { hostname: 'ws.cedarpad.com', service: 'http://127.0.0.1:4510' },
@@ -291,7 +291,7 @@ describe('planRecord', () => {
     })
   })
 
-  test('updates an unproxied tunnel CNAME — unproxied does not resolve at all', () => {
+  test('updates an unproxied tunnel CNAME: unproxied does not resolve at all', () => {
     const existing = [
       {
         id: 'rec-1',
@@ -395,7 +395,7 @@ describe('apply', () => {
     ])
   })
 
-  test('the second apply is a no-op — no mutating call at all', async () => {
+  test('the second apply is a no-op: no mutating call at all', async () => {
     const world = emptyWorld()
     installFetch(world)
 

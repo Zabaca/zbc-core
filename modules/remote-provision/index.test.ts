@@ -2,14 +2,14 @@ import { describe, expect, test } from 'bun:test'
 import { buildSshArgs, pickHost, runLocalCheck } from './index'
 
 describe('buildSshArgs', () => {
-  test('never prompts — an apply has no one to answer a passphrase or a host-key question', () => {
+  test('never prompts: an apply has no one to answer a passphrase or a host-key question', () => {
     const args = buildSshArgs({ host: 'vultr', user: 'root', connectTimeout: 8 })
     expect(args).toContain('BatchMode=yes')
     expect(args.join(' ')).toContain('ConnectTimeout=8')
     expect(args).toContain('root@vultr')
   })
 
-  test('leaves host-key checking at its default — accepting blindly would defeat it', () => {
+  test('leaves host-key checking at its default: accepting blindly would defeat it', () => {
     expect(
       buildSshArgs({ host: 'vultr', user: 'root', connectTimeout: 8 }).join(' '),
     ).not.toContain('StrictHostKeyChecking=no')
@@ -19,7 +19,7 @@ describe('buildSshArgs', () => {
 describe('pickHost', () => {
   // The vultr node is reachable two ways and they fail independently: the
   // tailnet name is the normal route, the public IP is what is left when the
-  // tailnet is exactly what broke — which is the state this module exists to
+  // tailnet is exactly what broke, which is the state this module exists to
   // repair.
   test('uses the first host that answers', async () => {
     const tried: string[] = []

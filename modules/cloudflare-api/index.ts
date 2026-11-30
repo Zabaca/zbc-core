@@ -6,19 +6,19 @@
 // Extracted the way `provision-core` was extracted, and for the same reason its
 // header gives. `cloudflare-zone` wrote these first; `cloudflare-tunnel` needed
 // the identical four, and the duplication was caught on the apply
-// that introduced it — which is the whole point of that test, since the
+// that introduced it, which is the whole point of that test, since the
 // previous convention was a comment asking a human to notice, and by the time
 // anybody counted the Cloudflare resolver was at four copies.
 //
 // The base URL below is the load-bearing one. Its `client/v4` is a version
-// pin, not a protocol constant: the day it moves, it moves once — a promise
+// pin, not a protocol constant: the day it moves, it moves once, a promise
 // that holds only while the string is written down in exactly one place, so it
 // is deliberately absent from every comment in `modules/`, this one included.
 //
 // `cloudflare-email`, `cloudflare-token` and `r2` predated the extraction and
 // carried private copies until 2026-09-02. Two of the copies knew things this
-// file did not — that a body is not always JSON, and that a caller sometimes
-// has to branch on the status — so they were folded in here (`CfError`, the
+// file did not (that a body is not always JSON, and that a caller sometimes
+// has to branch on the status), so they were folded in here (`CfError`, the
 // non-JSON guard, `!res.ok`) rather than dropped on the way over. The only
 // genuinely per-module part was naming which token scope was missing, and that
 // is `CfOptions.hints`. `c9s/src/cf.ts` is a fifth copy and stays: it lives in
@@ -35,8 +35,8 @@ export const API = 'https://api.cloudflare.com/client/v4'
  *
  * EVERY FIELD IS OPTIONAL, and that is the point. Cloudflare does not send one
  * shape: the documented one is `{code, message}`, and the Access endpoints
- * answer `{code, error}`. Typing this as `{message: string}` — which it was
- * until 2026-08-23 — is a claim about the API that the API does not honour, and
+ * answer `{code, error}`. Typing this as `{message: string}`, which it was
+ * until 2026-08-23, is a claim about the API that the API does not honour, and
  * it reads as true because the field is simply absent rather than wrong.
  */
 export interface CfApiError {
@@ -47,7 +47,7 @@ export interface CfApiError {
 }
 
 /**
- * Cloudflare answers every call with this envelope, including failures — the
+ * Cloudflare answers every call with this envelope, including failures: the
  * HTTP status is frequently 200 on an error, so `success` is the only field
  * that says whether anything happened.
  */
@@ -95,7 +95,7 @@ function describeCfError(entry: unknown): string {
  * it was the whole answer: a token minted with zone-scoped grants.
  *
  * Pure; exported for tests, and exported because a module that has to describe
- * a failure Cloudflare reported outside `cf` — a batch call, a probe — must not
+ * a failure Cloudflare reported outside `cf` (a batch call, a probe) must not
  * grow its own copy. That copying is what this file was extracted to end.
  */
 export function describeCfErrors(errors: unknown, status: number): string {
@@ -112,7 +112,7 @@ export function describeCfErrors(errors: unknown, status: number): string {
  * routing endpoints answers 404 on a shape the module then retries as a POST,
  * and `err.status === 404` is the only way to tell that apart from a real
  * failure. Everything thrown from `cfRaw`/`cf` is a `CfError`, so `instanceof`
- * is a safe narrowing at any call site — including the non-JSON case, where
+ * is a safe narrowing at any call site, including the non-JSON case, where
  * `codes` is empty because there was no envelope to read codes out of.
  */
 export class CfError extends Error {
@@ -134,15 +134,15 @@ export class CfError extends Error {
 /** Per-call options for `cf`/`cfRaw`. */
 export interface CfOptions {
   /**
-   * Per-code replacements for the thrown message — the module's scope hint.
+   * Per-code replacements for the thrown message: the module's scope hint.
    *
    * A 10000 "Authentication error" is the same fact for every module and a
    * different instruction for each: `cloudflare-email` needs five token scopes
    * named, `r2` needs one. That naming is the only genuinely per-module part of
-   * a Cloudflare failure, so it is the only hook here — the seam still throws
+   * a Cloudflare failure, so it is the only hook here: the seam still throws
    * `CfError` with the same status and codes, and only the text changes.
    *
-   * When an envelope carries several hinted codes, the LOWEST code wins —
+   * When an envelope carries several hinted codes, the LOWEST code wins,
    * deliberately, because the alternative is the order Cloudflare happened to
    * list its errors in, and a module's operator-facing text must not depend on
    * that. It also reproduces the copies this replaced, which tested their codes
@@ -155,8 +155,8 @@ export interface CfOptions {
  * Every error code the envelope carried, as numbers.
  *
  * `code` is typed `number | string` because Cloudflare sends both spellings; a
- * numeric string is the same code and is coerced, and anything else — a
- * non-numeric string, a missing field, an entry that is not an object at all —
+ * numeric string is the same code and is coerced, and anything else (a
+ * non-numeric string, a missing field, an entry that is not an object at all)
  * is not a code and is dropped rather than surfaced as `NaN`.
  *
  * Pure; exported for tests.
@@ -187,7 +187,7 @@ export function collectCfCodes(errors: unknown): number[] {
  *
  * - **The body is JSON.** A 5xx from Cloudflare's edge is an HTML page, and
  *   `res.json()` on it throws a parse error that names neither the call nor the
- *   status — the one moment a stack trace is least useful.
+ *   status, the one moment a stack trace is least useful.
  * - **`success` is the whole verdict.** It usually is, which is why the field
  *   exists; but a body that says `success: true` under a 4xx did not succeed,
  *   and returning its `result` hands the caller a shape it never checked.
@@ -217,7 +217,7 @@ export async function cfRaw<T>(
   if (!res.ok || !payload?.success) {
     const codes = collectCfCodes(payload?.errors)
     // Scanned over the hints rather than over `codes`, so which one wins is the
-    // module's own ordering and not the API's — see `CfOptions.hints`.
+    // module's own ordering and not the API's; see `CfOptions.hints`.
     const hinted = Object.keys(opts?.hints ?? {})
       .map(Number)
       .find((code) => codes.includes(code))
@@ -250,7 +250,7 @@ export async function cf<T>(
  *
  * Every Cloudflare module takes its token this way rather than from
  * secrets.yaml, because `cloudflare-token` rolls minted values on every apply
- * and persists none of them — a copy at rest is a copy that is already stale.
+ * and persists none of them: a copy at rest is a copy that is already stale.
  * The two error messages matter more than the happy path: a missing import and
  * a missing output are both silently `undefined` otherwise, and an apply that
  * carries `Bearer undefined` fails much later, at a Cloudflare 403 that reads
@@ -272,7 +272,7 @@ export function resolveApiToken(
  * one that says `apiToken` for the third entry of `serviceTokens` sends the
  * reader to the wrong line of an instance file.
  *
- * Both are now one line over `resolveOutput` — the rule and its three messages
+ * Both are now one line over `resolveOutput`: the rule and its three messages
  * live in `../../src/context`, and a module inside an `apply`/`destroy` should
  * say `ctx.output(ref, field)` instead, which every Cloudflare module in core
  * now does. These stay because they take a raw imports record rather than a
@@ -283,7 +283,7 @@ export function resolveApiToken(
  * Prefer `ctx.output` where you have a context: during a `destroy` it is the
  * call that can still answer. `cloudflare-tunnel`'s teardown read `ctx.imports`
  * through here and reported "which is not in this instance's imports" about an
- * instance that WAS imported — the engine simply had not applied it.
+ * instance that WAS imported; the engine simply had not applied it.
  */
 export function resolveRef(
   ref: { from?: string; output?: string },

@@ -57,7 +57,7 @@ describe('packageForDriver', () => {
     expect(packageForDriver('lvm')).toBe('lvm2')
   })
 
-  test('dir needs no package — it is always available', () => {
+  test('dir needs no package: it is always available', () => {
     expect(packageForDriver('dir')).toBeNull()
   })
 })
@@ -77,7 +77,7 @@ describe('poolExists', () => {
 })
 
 describe('renderCreateCommand', () => {
-  test('a sized pool is loop-backed — the size is a cap, not an allocation', () => {
+  test('a sized pool is loop-backed: the size is a cap, not an allocation', () => {
     expect(renderCreateCommand({ name: 'sessions', driver: 'btrfs', size: '200GiB' })).toBe(
       'sudo incus storage create sessions btrfs size=200GiB',
     )
@@ -91,17 +91,17 @@ describe('renderCreateCommand', () => {
 })
 
 describe('config schema', () => {
-  test('defaults to btrfs — in-tree, no DKMS, quota-capable', () => {
+  test('defaults to btrfs: in-tree, no DKMS, quota-capable', () => {
     expect(
       incusStoragePoolModule.configSchema.parse({ name: 'sessions', size: '200GiB' }).driver,
     ).toBe('btrfs')
   })
 
-  test('rejects a pool that is neither sized nor sourced — incus would silently pick a default', () => {
+  test('rejects a pool that is neither sized nor sourced: incus would silently pick a default', () => {
     expect(() => incusStoragePoolModule.configSchema.parse({ name: 'sessions' })).toThrow()
   })
 
-  test('rejects size and source together — they are different backing stories', () => {
+  test('rejects size and source together: they are different backing stories', () => {
     expect(() =>
       incusStoragePoolModule.configSchema.parse({
         name: 'sessions',

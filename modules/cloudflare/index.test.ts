@@ -10,16 +10,16 @@ import { cloudflareModule, routeUrl } from './index'
  *
  * These exercise the REAL `apply`, not `resolveWorkerValue` in isolation: a stub
  * `wrangler` binary is dropped at `<workdir>/node_modules/.bin/wrangler` (which
- * `resolveWrangler` prefers over `bunx`), so every wrangler invocation — the
- * `deploy` and each `secret put` — is recorded to a log file. The tests assert
+ * `resolveWrangler` prefers over `bunx`), so every wrangler invocation (the
+ * `deploy` and each `secret put`) is recorded to a log file. The tests assert
  * on what actually reached wrangler: `--var` flags on the deploy call, secret
- * values piped via stdin, and — for the fail-fast contract — that a bad
+ * values piped via stdin, and, for the fail-fast contract, that a bad
  * reference throws WITHOUT wrangler ever being run (no half-applied worker).
  */
 
 /**
  * POSIX-sh stub. Records each call (argv + stdin) to $STUB_LOG, and prints what
- * wrangler 4.129.0 prints — including, crucially, WHICH SCRIPT each subcommand
+ * wrangler 4.129.0 prints, including, crucially, WHICH SCRIPT each subcommand
  * resolved from the flags it was handed, since that is the thing under test:
  *
  *   - `deploy` → `Deployed <script> triggers` + a `<script>.workers.dev` URL,
@@ -28,7 +28,7 @@ import { cloudflareModule, routeUrl } from './index'
  *   - `secret put` → `Creating the secret for the Worker "<script>"` and
  *     `Success! Uploaded secret <KEY>`, where `<script>` comes from wrangler's
  *     `getLegacyScriptName`: `name && env ? name-env : name ?? config.name`.
- *     That last rule is the bug being tested — a stub that ignored it would let
+ *     That last rule is the bug being tested: a stub that ignored it would let
  *     a module passing BOTH flags look correct.
  *
  * `$STUB_SECRET_SILENT` makes `secret put` print nothing (exit 0 anyway, as
@@ -149,7 +149,7 @@ async function runApply(opts: {
   imports?: Record<string, unknown>
   /** Extra env for the stub (STUB_SECRET_SILENT / STUB_SECRET_WORKER). */
   stubEnv?: Record<string, string>
-  /** Written to `<workdir>/wrangler.jsonc` — the package's own wrangler config. */
+  /** Written to `<workdir>/wrangler.jsonc`, the package's own wrangler config. */
   wranglerConfig?: string
   /** Run against the freshly-created project root before `apply` (e.g. `git init`). */
   prepare?: (root: string) => void
@@ -247,7 +247,7 @@ const deployCall = (calls: WranglerCall[]) => calls.find((c) => c.argv[0] === 'd
 const secretCalls = (calls: WranglerCall[]) =>
   calls.filter((c) => c.argv[0] === 'secret' && c.argv[1] === 'put')
 
-describe('cloudflare apply — sanity', () => {
+describe('cloudflare apply: sanity', () => {
   test('the stub binary is actually invoked (deploy + URL parsed)', async () => {
     const { result, error, calls } = await runApply({})
     expect(error).toBeUndefined()
@@ -257,7 +257,7 @@ describe('cloudflare apply — sanity', () => {
   })
 })
 
-describe('cloudflare apply — plain-name resolution (secrets.yaml)', () => {
+describe('cloudflare apply: plain-name resolution (secrets.yaml)', () => {
   test('workerSecrets plain name → secret put with value piped via stdin', async () => {
     const { error, calls } = await runApply({
       config: { workerSecrets: ['MY_SECRET'] },
@@ -286,7 +286,7 @@ describe('cloudflare apply — plain-name resolution (secrets.yaml)', () => {
   })
 })
 
-describe('cloudflare apply — import-reference resolution (ctx.imports)', () => {
+describe('cloudflare apply: import-reference resolution (ctx.imports)', () => {
   test('workerVars { name, from, output } → resolved value as --var under NAME', async () => {
     const { error, calls } = await runApply({
       config: { workerVars: [{ name: 'DB_URL', from: 'main-db', output: 'databaseUrl' }] },
@@ -314,7 +314,7 @@ describe('cloudflare apply — import-reference resolution (ctx.imports)', () =>
   })
 })
 
-describe('cloudflare apply — apiToken from an imported instance', () => {
+describe('cloudflare apply: apiToken from an imported instance', () => {
   test('apiToken { from, output } → wrangler runs with the imported value, not secrets.yaml', async () => {
     const { error, calls } = await runApply({
       config: { apiToken: { from: 'deploy-token', output: 'tokenValue' } },
@@ -361,7 +361,7 @@ describe('cloudflare apply — apiToken from an imported instance', () => {
   })
 })
 
-describe('cloudflare apply — hard errors are fail-fast (no wrangler runs)', () => {
+describe('cloudflare apply: hard errors are fail-fast (no wrangler runs)', () => {
   test('reference to an instance not in imports throws, naming both', async () => {
     const { error, calls } = await runApply({
       config: { workerVars: [{ name: 'X', from: 'ghost', output: 'y' }] },
@@ -434,12 +434,12 @@ describe('routeUrl', () => {
  *
  * It used to be twenty lines that could not: the engine handed `destroy` an
  * empty `imports`, so the `apiToken` reference was wrapped in a swallowed catch
- * and fell back to a `CLOUDFLARE_API_TOKEN` in secrets.yaml — a second copy at
+ * and fell back to a `CLOUDFLARE_API_TOKEN` in secrets.yaml, a second copy at
  * rest of a credential `cloudflare-token` mints fresh and never persists. The
  * engine now applies the referenced instance on demand, so the reference is the
  * answer and the fallback is gone.
  */
-describe('cloudflare destroy — the same credential rule as apply', () => {
+describe('cloudflare destroy: the same credential rule as apply', () => {
   test('an apiToken reference is used, not secrets.yaml', async () => {
     const { error, calls } = await runDestroy({
       config: { apiToken: { from: 'deploy-token', output: 'tokenValue' } },
@@ -451,7 +451,7 @@ describe('cloudflare destroy — the same credential rule as apply', () => {
     expect(calls[0]?.token).toBe('minted-tok')
   })
 
-  test('an unresolvable apiToken reference fails by name — it no longer falls back', async () => {
+  test('an unresolvable apiToken reference fails by name; it no longer falls back', async () => {
     const { error, calls } = await runDestroy({
       config: { apiToken: { from: 'deploy-token', output: 'tokenValue' } },
       imports: {},
@@ -479,12 +479,12 @@ describe('cloudflare destroy — the same credential rule as apply', () => {
  * Which script a secret lands on.
  *
  * wrangler's secret commands resolve their target through `getLegacyScriptName`
- * — `args.name && args.env ? `${args.name}-${args.env}` : args.name ?? config.name`
- * — so passing BOTH flags targets `<workerName>-<wranglerEnv>`, a script no
+ * (`args.name && args.env ? `${args.name}-${args.env}` : args.name ?? config.name`),
+ * so passing BOTH flags targets `<workerName>-<wranglerEnv>`, a script no
  * deploy ever created. `deploy` and `delete` do not go through that function and
  * honour `--name` on its own, which is why only the secret push was wrong.
  */
-describe('cloudflare apply — a secret lands on the script that was deployed', () => {
+describe('cloudflare apply: a secret lands on the script that was deployed', () => {
   test('workerName + wranglerEnv → secret put targets --name alone', async () => {
     const { error, calls } = await runApply({
       config: {
@@ -520,10 +520,10 @@ describe('cloudflare apply — a secret lands on the script that was deployed', 
  * The success-theater guard the deploy path already had, on the secret push.
  *
  * `wrangler secret put` exits 0 even when the script it targeted does not
- * exist — it creates a draft worker and reports success — so the exit code
+ * exist (it creates a draft worker and reports success), so the exit code
  * alone says nothing about where the secret landed.
  */
-describe('cloudflare apply — a silent secret push is a failed apply', () => {
+describe('cloudflare apply: a silent secret push is a failed apply', () => {
   test('secret put exits 0 with no confirmation → apply throws, naming the secret', async () => {
     const { error } = await runApply({
       config: { workerSecrets: ['MY_SECRET'] },
@@ -540,7 +540,7 @@ describe('cloudflare apply — a silent secret push is a failed apply', () => {
       secrets: { GCAL_TOKEN: 'g-tok' },
       // The deploy created `foothill-metabolic`; wrangler reports it wrote the
       // secret to the name the OLD both-flags call would have produced. The
-      // module cannot generate this any more, so the stub forces it — the guard
+      // module cannot generate this any more, so the stub forces it; the guard
       // is what stands between a future regression and another silent apply.
       stubEnv: { STUB_SECRET_WORKER: 'foothill-metabolic-production' },
     })
@@ -560,11 +560,11 @@ describe('cloudflare apply — a silent secret push is a failed apply', () => {
  * wrangler has no CLI flag for it. Four consumers wrote a `d1` module and every
  * one still hardcoded `database_id` in `wrangler.jsonc` for exactly that reason.
  *
- * These assert on the config file the stub was actually handed — the generated
+ * These assert on the config file the stub was actually handed: the generated
  * copy is deleted the moment deploy returns, so the log is the only outside
  * view of it.
  */
-describe('cloudflare apply — bindings resolve into the wrangler config', () => {
+describe('cloudflare apply: bindings resolve into the wrangler config', () => {
   const D1_CONFIG = `{
   // A package's own wrangler config declares the binding; the id is not its business.
   "name": "my-worker",
@@ -658,7 +658,7 @@ describe('cloudflare apply — bindings resolve into the wrangler config', () =>
     expect(calls).toHaveLength(0)
   })
 
-  test('r2Bindings still patches r2_buckets[].bucket_name — same code path', async () => {
+  test('r2Bindings still patches r2_buckets[].bucket_name (same code path)', async () => {
     const { error, configs } = await runApply({
       wranglerConfig: `{
   // comments and trailing commas survive being read, not being written
@@ -700,8 +700,8 @@ describe('cloudflare apply — bindings resolve into the wrangler config', () =>
    * Wrangler's binding keys are NOT inheritable: `d1_databases`, `r2_buckets`,
    * `kv_namespaces`, `queues` and friends declared at the top level are not
    * merged into `env.<name>`. Patching the top-level entry and deploying with
-   * `--env` would therefore ship a worker with no such binding at all —
-   * wrangler only warns — while this module printed the binding as wired.
+   * `--env` would therefore ship a worker with no such binding at all
+   * (wrangler only warns) while this module printed the binding as wired.
    */
   test('with wranglerEnv, a binding declared only at the top level is an error', async () => {
     const { error, calls } = await runApply({
@@ -755,13 +755,13 @@ describe('cloudflare apply — bindings resolve into the wrangler config', () =>
 })
 
 /**
- * `deployIdVar` — the var that makes an image-only deploy visible.
+ * `deployIdVar`: the var that makes an image-only deploy visible.
  *
  * GITHUB_SHA is cleared for the whole block and restored afterwards: this suite
  * runs in GitHub Actions too, where it is set, and two of these tests are about
  * what happens when it is NOT.
  */
-describe('cloudflare apply — deployIdVar names the deploy', () => {
+describe('cloudflare apply: deployIdVar names the deploy', () => {
   const realSha = process.env.GITHUB_SHA
   beforeEach(() => {
     delete process.env.GITHUB_SHA
@@ -783,7 +783,7 @@ describe('cloudflare apply — deployIdVar names the deploy', () => {
     )
   })
 
-  test('unset, nothing is injected — an existing instance deploys exactly as before', async () => {
+  test('unset, nothing is injected: an existing instance deploys exactly as before', async () => {
     const { error, calls } = await runApply({
       config: { workerVars: [{ name: 'WALGIT_PUBLIC', value: '1' }] },
       stubEnv: { GITHUB_SHA: '0123456789abcdef0123456789abcdef01234567' },
@@ -826,7 +826,7 @@ describe('cloudflare apply — deployIdVar names the deploy', () => {
 
   /**
    * A one-commit repository whose only tracked file is a `.gitignore` ignoring
-   * everything else — so the stub binary and the call log the harness drops in
+   * everything else, so the stub binary and the call log the harness drops in
    * beside it do not read as a dirty tree.
    */
   const gitInit = (repo: string) => {
@@ -892,14 +892,14 @@ describe('cloudflare apply — deployIdVar names the deploy', () => {
 })
 
 /**
- * `deployCheck` — the apply reads back what the Worker serves.
+ * `deployCheck`: the apply reads back what the Worker serves.
  *
  * Seven consumers each wrote this after `zbc apply`: poll a path until it names
  * the commit just deployed. wrangler exiting 0 says the upload was accepted; it
  * does not say which version answers, and the first answer after a deploy is
  * often the old one.
  */
-describe('cloudflare apply — deployCheck reads the deploy id back', () => {
+describe('cloudflare apply: deployCheck reads the deploy id back', () => {
   const SHA = '0123456789abcdef0123456789abcdef01234567'
   const realSha = process.env.GITHUB_SHA
   const realFetch = globalThis.fetch

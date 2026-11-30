@@ -4,7 +4,7 @@
 // could build one was a real `zbc apply`. So module authors did one of two
 // things: hand-build a context literal at the top of every test file (and get
 // `secret`/`output` subtly wrong, or omit them and pass a bare record), or pull
-// pure helpers out of `apply` purely to have something callable — which tests
+// pure helpers out of `apply` purely to have something callable, which tests
 // the helpers and leaves `apply` itself, where the provider calls and the
 // wiring live, unexercised.
 //
@@ -15,11 +15,11 @@ import { createApplyContext } from './context'
 import type { ApplyContext, OutputOptions, OutputRef, SecretOptions } from './types'
 
 export interface TestContextOptions {
-  /** `secrets.yaml` for this test. Default: none — every `ctx.secret` throws. */
+  /** `secrets.yaml` for this test. Default: none; every `ctx.secret` throws. */
   secrets?: Record<string, string>
   /** Imported instances' outputs, by instance name. Default: none. */
   imports?: Record<string, unknown>
-  /** Default `/zbc-test-project` — a path no test should be writing to. */
+  /** Default `/zbc-test-project`, a path no test should be writing to. */
   projectRoot?: string
   /**
    * This context is an action's: `ctx.storeSecret` records what it was given
@@ -34,7 +34,7 @@ export interface TestApplyContext extends ApplyContext {
   /** Secret keys the module asked for, in the order it asked. */
   readonly secretsRead: string[]
   /**
-   * Output refs the module resolved, as `<instance>.<output>`, in order —
+   * Output refs the module resolved, as `<instance>.<output>`, in order,
    * through either `output` or `outputValue`.
    */
   readonly outputsRead: string[]
@@ -46,7 +46,7 @@ export interface TestApplyContext extends ApplyContext {
  * An `ApplyContext` over stubbed secrets and imports.
  *
  * The rules are not re-implemented here: `secret` and `output` are the engine's
- * own, so a test sees the same failure a deploy would — a missing secret throws
+ * own, so a test sees the same failure a deploy would: a missing secret throws
  * naming the key rather than handing the module `undefined` and failing later
  * at a provider 403 that reads like a permissions problem.
  *

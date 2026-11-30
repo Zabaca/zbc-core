@@ -16,7 +16,7 @@ import {
 } from '../cloudflare-api'
 
 /**
- * d1 — provisions a Cloudflare D1 database via the REST API (r2-style:
+ * d1: provisions a Cloudflare D1 database via the REST API (r2-style:
  * token through ctx.secret, idempotent list→create, console.log progress).
  *
  * Five zbc consumers wrote this module before it existed here, and all five
@@ -24,7 +24,7 @@ import {
  * `{databaseName, databaseId}`. What none of them closed is the gap AFTER the
  * module: every one still hardcoded `database_id` in its `wrangler.jsonc`,
  * because there was no way for an output to reach a provider config file. There
- * is now — the `cloudflare` module's `bindings` key (ADR-0014) — so a worker
+ * is now (the `cloudflare` module's `bindings` key (ADR-0014)), so a worker
  * wires the database in as `{ type: 'd1_databases', binding: 'DB', field:
  * 'database_id', from: '<this instance>', output: 'databaseId' }` and the
  * placeholder id in the checked-in wrangler config is never read.
@@ -40,7 +40,7 @@ import {
  * `cloudflare` module takes its deploy credential.
  */
 
-/** Named per-code guidance for this module's calls — see `../cloudflare-api`. */
+/** Named per-code guidance for this module's calls; see `../cloudflare-api`. */
 const optsFor = (source: ApiTokenSource | undefined): CfOptions => ({
   hints: { 10000: tokenScopeHint(source, 'the Account → D1: Edit scope') },
 })
@@ -55,7 +55,7 @@ interface D1Database {
  *
  * Paginated rather than asked for in one oversized page: D1's list endpoint
  * caps `per_page`, so a `per_page=1000` that "worked" on a small account is a
- * silent wrong answer on a large one — the database exists, the listing does
+ * silent wrong answer on a large one: the database exists, the listing does
  * not show it, and apply creates a second one under a name that is already
  * taken.
  */
@@ -84,7 +84,7 @@ async function listDatabases(
   )
 }
 
-/** One entry of `/query`'s result array — D1 reports per STATEMENT, not per call. */
+/** One entry of `/query`'s result array; D1 reports per STATEMENT, not per call. */
 interface D1StatementResult {
   success?: boolean
   error?: string
@@ -97,7 +97,7 @@ interface D1StatementResult {
  * thing this endpoint does differently from every other Cloudflare call:
  * `/query` answers with an array of per-statement results, and a statement can
  * fail inside an envelope that reports success. Reading only the envelope makes
- * a schema that was never applied look converged — and, worse, hides the
+ * a schema that was never applied look converged and, worse, hides the
  * "duplicate column name" that `isDuplicateColumn` exists to recognise.
  *
  * A per-statement failure is re-thrown as a `CfError` carrying SQLite's own
@@ -127,14 +127,14 @@ async function query(
  * Did this failure say the column is already there?
  *
  * SQLite has no `ADD COLUMN IF NOT EXISTS`, so "duplicate column name" is the
- * SUCCESS case of a replayed additive column — the only one. Matched on the
+ * SUCCESS case of a replayed additive column, the only one. Matched on the
  * message rather than on a code because D1 answers every SQL error with the
  * same code (7500); the message is where SQLite's own text survives.
  */
 function isDuplicateColumn(err: unknown): boolean {
   // Matched on the message, which `CfOptions.hints` would REPLACE for a hinted
   // code. Only 10000 (a rejected token) is hinted here, and a rejected token is
-  // not a duplicate column, so the two cannot collide today — if a hint is ever
+  // not a duplicate column, so the two cannot collide today; if a hint is ever
   // added for a SQL-level code, this has to be revisited with it.
   return err instanceof CfError && /duplicate column name/i.test(err.message)
 }
@@ -213,18 +213,18 @@ function applyMigrations(opts: {
 export const d1Module = defineModule({
   name: 'd1',
   configSchema: z.object({
-    /** Cloudflare account id (not a secret — it's in the dashboard URL). */
+    /** Cloudflare account id (not a secret; it's in the dashboard URL). */
     accountId: z.string(),
     /**
      * Where the credential comes from. Omit to read CLOUDFLARE_API_TOKEN from
      * this environment's secrets.yaml. Set `{ from, output }` to pull it from
-     * an imported instance's outputs instead — e.g. a minted `cloudflare-token`
-     * whose permissions include D1 Read and D1 Write — so it never sits at
+     * an imported instance's outputs instead (e.g. a minted `cloudflare-token`
+     * whose permissions include D1 Read and D1 Write) so it never sits at
      * rest. Mirrors the `cloudflare` module's `apiToken`. `{ secret }` reads
      * another key of secrets.yaml instead.
      */
     apiToken: apiTokenSchema.optional(),
-    /** Database name — account-scoped, so namespace it per project/env. */
+    /** Database name: account-scoped, so namespace it per project/env. */
     databaseName: z.string(),
     /**
      * Location hint for new databases (e.g. 'wnam', 'enam', 'weur'). Only
@@ -232,7 +232,7 @@ export const d1Module = defineModule({
      */
     primaryLocationHint: z.string().optional(),
     /**
-     * End-state DDL, replayed in order on EVERY apply — so every statement has
+     * End-state DDL, replayed in order on EVERY apply, so every statement has
      * to be idempotent on its own (`CREATE TABLE IF NOT EXISTS`, `CREATE INDEX
      * IF NOT EXISTS`). This keeps no ledger: it converges a schema the same
      * way the rest of a module converges a resource. A history that holds
@@ -264,7 +264,7 @@ export const d1Module = defineModule({
      * Columns added to an existing table, applied after `statements`. Separate
      * from them because `ALTER TABLE … ADD COLUMN` is the one thing SQLite
      * gives no `IF NOT EXISTS` spelling, so replaying it needs the
-     * already-there failure treated as success — see `isDuplicateColumn`.
+     * already-there failure treated as success; see `isDuplicateColumn`.
      */
     additiveColumns: z
       .array(z.object({ table: z.string(), column: z.string(), definition: z.string() }))
@@ -369,7 +369,7 @@ export const d1Module = defineModule({
     const { accountId, databaseName } = config
     // The lookup is deliberately OUTSIDE the try: the forgiving case is
     // "already gone", and that is the `!existing` branch. A listing that failed
-    // — a rejected token, a 5xx — proves nothing about whether the database is
+    // (a rejected token, a 5xx) proves nothing about whether the database is
     // there, and reporting it as a skipped delete leaves the resource standing.
     const existing = (await listDatabases(apiToken, accountId, OPTS)).find(
       (d) => d.name === databaseName,
@@ -396,8 +396,8 @@ export const d1Module = defineModule({
    * query, and the caller of `databaseId` is a Worker whose first act is to
    * query it. So the probe is that query (ADR-0013: readiness is proved
    * against the capability the caller will use, not against a generic liveness
-   * endpoint), and the engine holds the outputs at every `imports` edge —
-   * including the `bindings` edge into a wrangler config — until it answers.
+   * endpoint), and the engine holds the outputs at every `imports` edge,
+   * including the `bindings` edge into a wrangler config, until it answers.
    */
   ready: {
     proves: 'the database answers a query',

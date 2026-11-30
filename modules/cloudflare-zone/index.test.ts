@@ -5,10 +5,10 @@ import { cloudflareZoneModule } from './index'
  * End-to-end tests for the cloudflare-zone module, at the provisioning seam:
  * given a declared zone and a recorded API surface, the right calls are made.
  *
- * Same pattern as `vendor/zbc/modules/cloudflare-token/index.test.ts` — the
+ * Same pattern as `vendor/zbc/modules/cloudflare-token/index.test.ts`: the
  * REAL `apply` runs against a stubbed `globalThis.fetch`. The difference is
  * that this stub is a tiny in-memory Cloudflare DNS: POST/PATCH/DELETE mutate
- * its record store. That is what makes the no-op assertion honest — apply
+ * its record store. That is what makes the no-op assertion honest: apply
  * twice against one stub and the second pass sees the world the first pass
  * left behind, so "zero mutating calls" means the converge really settled.
  *
@@ -276,7 +276,7 @@ async function captureLog(fn: () => Promise<unknown>): Promise<string> {
 const APEX_AAAA = { type: 'AAAA', name: '@', content: '100::', proxied: true }
 const WWW_AAAA = { type: 'AAAA', name: 'www', content: '100::', proxied: true }
 
-describe('cloudflare-zone apply — create path', () => {
+describe('cloudflare-zone apply: create path', () => {
   test('declared records absent from the zone are created, and nothing else is called', async () => {
     const { result, error, calls } = await runApply({
       config: {
@@ -311,7 +311,7 @@ describe('cloudflare-zone apply — create path', () => {
       ttl: 1,
       proxied: true,
     })
-    // A TXT record must not carry `proxied` at all — Cloudflare has no such
+    // A TXT record must not carry `proxied` at all: Cloudflare has no such
     // concept for it, and sending `false` would look like a deliberate choice.
     expect(posts[2]!.body).toEqual({
       type: 'TXT',
@@ -346,7 +346,7 @@ describe('cloudflare-zone apply — create path', () => {
   })
 })
 
-describe('cloudflare-zone apply — the no-op criterion', () => {
+describe('cloudflare-zone apply: the no-op criterion', () => {
   test('a second converge with no changes issues ZERO mutating calls and reports no drift', async () => {
     const stub = installFetchStub({ zones: ZONES, records: { 'zone-1': [] } })
     const config = {
@@ -376,7 +376,7 @@ describe('cloudflare-zone apply — the no-op criterion', () => {
   })
 })
 
-describe('cloudflare-zone apply — updates, not delete-then-create', () => {
+describe('cloudflare-zone apply: updates, not delete-then-create', () => {
   test('a changed record value produces a PATCH on the same record id', async () => {
     const { error, calls, result } = await runApply({
       config: { records: [{ type: 'A', name: 'www', content: '203.0.113.9', proxied: true }] },
@@ -455,7 +455,7 @@ describe('cloudflare-zone apply — updates, not delete-then-create', () => {
   })
 })
 
-describe('cloudflare-zone apply — drift and deletion gating', () => {
+describe('cloudflare-zone apply: drift and deletion gating', () => {
   const strayState = (): StubState => ({
     zones: ZONES,
     records: {
@@ -511,7 +511,7 @@ describe('cloudflare-zone apply — drift and deletion gating', () => {
   })
 })
 
-describe('cloudflare-zone apply — email-provisioned records are never deleted', () => {
+describe('cloudflare-zone apply: email-provisioned records are never deleted', () => {
   // Exactly what `vendor/zbc/modules/cloudflare-email` provisions server-side
   // when a domain is onboarded for sending. None of it is declared here, and
   // an authoritative zone module that deleted undeclared records would take
@@ -595,7 +595,7 @@ describe('cloudflare-zone apply — email-provisioned records are never deleted'
       'rec-spf',
     ])
     expect(result?.emailProvisioned).toHaveLength(6)
-    // The email records are not even reported as drift — they have an owner,
+    // The email records are not even reported as drift: they have an owner,
     // it is just not this module. Only the genuinely stray record is.
     expect(result?.undeclared).toEqual(['A x.example.test -> 198.51.100.7'])
   })
@@ -650,7 +650,7 @@ describe('cloudflare-zone apply — email-provisioned records are never deleted'
   })
 })
 
-describe('cloudflare-zone configSchema — `proxied` is required, and only where it means something', () => {
+describe('cloudflare-zone configSchema: `proxied` is required, and only where it means something', () => {
   for (const type of ['A', 'AAAA', 'CNAME'] as const) {
     test(`${type} without \`proxied\` is rejected`, () => {
       expect(() =>
@@ -665,7 +665,7 @@ describe('cloudflare-zone configSchema — `proxied` is required, and only where
     })
   }
 
-  test('TXT with `proxied` is rejected — the flag has no meaning there', () => {
+  test('TXT with `proxied` is rejected: the flag has no meaning there', () => {
     expect(() =>
       parseConfig({ records: [{ type: 'TXT', name: '@', content: 'hi', proxied: true }] }),
     ).toThrow()
@@ -686,7 +686,7 @@ describe('cloudflare-zone configSchema — `proxied` is required, and only where
   })
 })
 
-describe('cloudflare-zone apply — hard errors are fail-fast', () => {
+describe('cloudflare-zone apply: hard errors are fail-fast', () => {
   test('the token reference must resolve; a bad one throws before any call', async () => {
     const stub = installFetchStub({ zones: ZONES })
     const { error } = await runApply({ imports: {}, stub })
@@ -705,7 +705,7 @@ describe('cloudflare-zone apply — hard errors are fail-fast', () => {
     expect(mutations(calls)).toHaveLength(0)
   })
 
-  test('a zone owned by another account is refused — zones are per account', async () => {
+  test('a zone owned by another account is refused: zones are per account', async () => {
     const { error, calls } = await runApply({
       config: { accountId: 'acct-other' },
       state: { zones: ZONES },
@@ -846,7 +846,7 @@ describe('cloudflare-zone apply: creating the zone', () => {
   })
 })
 
-describe('cloudflare-zone apply — zone settings', () => {
+describe('cloudflare-zone apply: zone settings', () => {
   const insecure = (): StubState => ({
     zones: ZONES,
     records: { 'zone-1': [] },
@@ -896,7 +896,7 @@ describe('cloudflare-zone apply — zone settings', () => {
     })
     expect(error?.message).toContain('min_tls_version')
     expect(error?.message).toContain('editable')
-    // Nothing was written — not the setting that WAS editable, and not the record.
+    // Nothing was written: not the setting that WAS editable, and not the record.
     expect(mutations(calls)).toHaveLength(0)
   })
 

@@ -10,7 +10,7 @@ import {
 } from '../cloudflare-api'
 
 /**
- * r2 — provisions a Cloudflare R2 bucket via the REST API (turso-style:
+ * r2: provisions a Cloudflare R2 bucket via the REST API (turso-style:
  * token through ctx.secret, idempotent list→create, console.log progress).
  *
  * Exists so bucket lifecycle is owned by infra instead of being a side effect
@@ -25,7 +25,7 @@ import {
  */
 
 /**
- * Named per-code guidance for this module's calls — the one genuinely
+ * Named per-code guidance for this module's calls: the one genuinely
  * per-module part of a Cloudflare failure. Everything else about the envelope
  * (the base URL, the error shapes, the typed throw) is `../cloudflare-api`'s.
  */
@@ -36,11 +36,11 @@ const optsFor = (source: ApiTokenSource | undefined): CfOptions => ({
 export const r2Module = defineModule({
   name: 'r2',
   configSchema: z.object({
-    /** Cloudflare account id (not a secret — it's in the dashboard URL). */
+    /** Cloudflare account id (not a secret; it's in the dashboard URL). */
     accountId: z.string(),
     /** Where the token comes from when it is not CLOUDFLARE_API_TOKEN; see `apiTokenSchema`. */
     apiToken: apiTokenSchema.optional(),
-    /** Bucket name — account-scoped, so namespace it per project/env. */
+    /** Bucket name: account-scoped, so namespace it per project/env. */
     bucketName: z.string(),
     /**
      * Location hint for new buckets (e.g. 'wnam', 'enam', 'weur'). Only
@@ -87,8 +87,8 @@ export const r2Module = defineModule({
   },
   /**
    * Delete the bucket. NOTE: the management API refuses to delete a NON-EMPTY
-   * bucket and has no object purge, so this — and therefore an `ephemeral: true`
-   * r2 instance, whose destroy+re-apply the engine drives — only comes out clean
+   * bucket and has no object purge, so this (and therefore an `ephemeral: true`
+   * r2 instance, whose destroy+re-apply the engine drives) only comes out clean
    * for buckets whose objects the app itself removes, or that stay small enough
    * to purge by hand. A refusal is logged, not thrown: it is the ordinary
    * outcome for a bucket still holding data, and a `zbc destroy` that aborted
@@ -107,7 +107,7 @@ export const r2Module = defineModule({
       )
       console.log(`  Deleted bucket "${config.bucketName}"`)
     } catch (err) {
-      // Most common cause: bucket not empty (the API refuses). Surface it —
+      // Most common cause: bucket not empty (the API refuses). Surface it:
       // silent skips here would strand storage.
       console.log(`  Bucket delete skipped: ${(err as Error).message}`)
     }
