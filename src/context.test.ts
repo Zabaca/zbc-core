@@ -1,6 +1,8 @@
 import { describe, expect, test } from 'bun:test'
 import {
+  assertCanStore,
   canStoreInEnvironment,
+  canStoreSecret,
   createApplyContext,
   ensureApplyContext,
   resolveOutput,
@@ -345,5 +347,36 @@ describe('a storeSecret that honours { environment } says so, and one that does 
     )
     // Shown once by its provider, so it is not dropped.
     expect(stored.THERE).toBe('b')
+  })
+
+  test('a context with no writer at all is not marked as able to store anywhere', () => {
+    // An apply under this engine, and an action under a CLI from before actions stored.
+    const apply = createApplyContext({ secrets: {}, imports: {} } as never)
+    const { storeSecret: _gone, ...before } = apply
+    const ancient = ensureApplyContext(before as never)
+
+    for (const ctx of [apply, ancient]) {
+      expect(canStoreSecret(ctx)).toBe(false)
+      expect(canStoreInEnvironment(ctx)).toBe(false)
+      expect(() => assertCanStore(ctx)).toThrow(/cannot store a secret[\s\S]*Nothing was created/)
+      expect(() => assertCanStore(ctx, 'host')).toThrow(/cannot store a secret/)
+    }
+  })
+
+  test('assertCanStore passes what can store, and names the environment an older CLI cannot reach', () => {
+    const now = createApplyContext({
+      secrets: {},
+      imports: {},
+      storeSecret: async () => {},
+    } as never)
+    expect(() => assertCanStore(now)).not.toThrow()
+    expect(() => assertCanStore(now, 'host')).not.toThrow()
+
+    const older = ensureApplyContext({ ...now, storeSecret: async (_k: string, _v: string) => {} })
+    expect(canStoreSecret(older)).toBe(true)
+    expect(() => assertCanStore(older)).not.toThrow()
+    expect(() => assertCanStore(older, 'host')).toThrow(
+      /host environment[\s\S]*Nothing was created/,
+    )
   })
 })

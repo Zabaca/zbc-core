@@ -190,7 +190,12 @@ export function storeSecretOver(
     // Another environment's secret is not one this run can read.
     if (where === undefined) input.secrets[key] = value
   }
-  return Object.assign(store, { [STORES_IN_ENVIRONMENT]: true })
+  // The mark is the writer's, not this wrapper's: with none behind it (an
+  // apply, or a CLI from before actions stored anything) nothing can be stored,
+  // here or elsewhere, and a module asking first must be told so.
+  return input.storeSecret
+    ? Object.assign(store, { [STORES_IN_ENVIRONMENT]: true })
+    : Object.assign(store, { [STORES_NOTHING]: true })
 }
 
 /**
@@ -204,6 +209,8 @@ export function storeSecretOver(
  * because the two copies of this file do not share a module scope.
  */
 const STORES_IN_ENVIRONMENT = Symbol.for('zbc.storeSecret.environment')
+/** The mark on a `storeSecret` with no writer behind it: every call throws. */
+const STORES_NOTHING = Symbol.for('zbc.storeSecret.none')
 
 /**
  * Whether `ctx.storeSecret(key, value, { environment })` will reach that
@@ -212,6 +219,37 @@ const STORES_IN_ENVIRONMENT = Symbol.for('zbc.storeSecret.environment')
  */
 export function canStoreInEnvironment(ctx: ApplyContext): boolean {
   return (ctx.storeSecret as unknown as Record<symbol, unknown>)[STORES_IN_ENVIRONMENT] === true
+}
+
+/**
+ * Whether `ctx.storeSecret` can store at all. False in an apply, a destroy and
+ * a probe, and in an action run by a CLI from before actions could store: the
+ * call would throw, after the provider has already answered.
+ */
+export function canStoreSecret(ctx: ApplyContext): boolean {
+  return (ctx.storeSecret as unknown as Record<symbol, unknown>)[STORES_NOTHING] !== true
+}
+
+/**
+ * Throw unless a secret about to be minted can be stored where it is meant to
+ * go. Called before the provider is asked for anything: a credential shown
+ * once, or a rotation that kills the old one, must not be made by a run that
+ * has nowhere to put the result.
+ */
+export function assertCanStore(ctx: ApplyContext, environment?: string): void {
+  if (!canStoreSecret(ctx)) {
+    throw new Error(
+      'this run cannot store a secret: the zbc CLI running it is older than the engine vendored in ' +
+        'this project (or this is not `zbc run`). Run it with the version .zbc-vendor.json records: ' +
+        '`bunx @zabaca/zbc@<that version> run …`. Nothing was created or rotated.',
+    )
+  }
+  if (environment !== undefined && !canStoreInEnvironment(ctx)) {
+    throw new Error(
+      `the secret is to be stored in the ${environment} environment, and ${OLD_CLI_STORE} ` +
+        'Nothing was created or rotated.',
+    )
+  }
 }
 
 /** What to run instead, said the same way wherever the old CLI is caught. */
@@ -272,7 +310,7 @@ export function ensureApplyContext(ctx: ApplyContextInput | ApplyContext): Apply
   // A full context whose `storeSecret` predates `{ environment }`: an older CLI
   // running this newer engine. Left alone it would file the secret in the wrong
   // environment and say nothing.
-  if (!canStoreInEnvironment(candidate)) {
+  if (canStoreSecret(candidate) && !canStoreInEnvironment(candidate)) {
     return { ...candidate, storeSecret: refusingEnvironment(candidate.storeSecret) }
   }
   return candidate

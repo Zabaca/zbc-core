@@ -1045,6 +1045,24 @@ describe('a CLI older than the engine cannot store into another environment', ()
     expect(old.stored).toEqual({})
   })
 
+  test('a CLI from before actions stored anything is refused too, even for this environment', async () => {
+    const world = emptyWorld()
+    installFetch(world)
+    const here = { ...forHost, serviceTokenSecret: 'DOOR_SECRET' }
+    await act('mint', here)
+    const before = JSON.stringify(world.tokens)
+
+    // Its context has no storeSecret; the vendored engine adds one with no writer behind it.
+    const { storeSecret: _gone, ...ancient } = createTestContext({
+      secrets: {},
+      imports: ctx.imports,
+    })
+    await expect(
+      cloudflareAccessModule.actions!.rotate!.run(parse(here), ancient as never),
+    ).rejects.toThrow(/cannot store a secret[\s\S]*Nothing was created or rotated/)
+    expect(JSON.stringify(world.tokens)).toBe(before)
+  })
+
   test('a secret kept in this environment is unaffected by the older CLI', async () => {
     installFetch(emptyWorld())
     const old = oldCliContext()

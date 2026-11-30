@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import { assertCanStore } from '../../src/context'
 import { defineModule } from '../../src/define-module'
 import type { ApplyContext } from '../../src/types'
 import { cf } from '../cloudflare-api'
@@ -296,6 +297,8 @@ export const cloudflareStoredTokenModule = defineModule({
       description:
         'Create the token and store it in secrets.yaml under the keys `store` names; refuses if a token of this name exists',
       async run(config, ctx) {
+        // Before Cloudflare is asked: a value with nowhere to go must not be made.
+        assertCanStore(ctx)
         const root = rootToken(config, ctx)
         const policies = await resolvePolicies(config, root)
         if (await findToken(config, root)) {
@@ -319,6 +322,8 @@ export const cloudflareStoredTokenModule = defineModule({
         "Re-apply the token's policies and roll its value; the stored value stops working at once",
       irreversible: true,
       async run(config, ctx) {
+        // Before Cloudflare is asked: a value with nowhere to go must not be made.
+        assertCanStore(ctx)
         const root = rootToken(config, ctx)
         const policies = await resolvePolicies(config, root)
         const existing = await findToken(config, root)
