@@ -109,6 +109,13 @@ const configSchema = z.object({
    * the tunnel, plus "Zone Read" and "DNS Write" for the hostname records.
    */
   apiToken: apiTokenSchema,
+  /**
+   * The key in this environment's secrets.yaml the `store-run-token` action
+   * writes the run token under, for a cloudflared that reads it from there and
+   * not from this instance's outputs. Optional: without it the action has
+   * nowhere to write and says so.
+   */
+  runTokenSecret: z.string().min(1).optional(),
   /** Zone apex every ingress hostname must live under, e.g. `cedarpad.com`. */
   zone: z.string().min(1),
   /** Ordered ingress rules. The catch-all is appended automatically. */
@@ -250,13 +257,27 @@ export const cloudflareTunnelModule = defineModule({
   configSchema,
   outputs: z.object({
     tunnelId: z.string(),
-    /** `TUNNEL_TOKEN` for `cloudflared tunnel run`. Stable for the tunnel's life. */
+    /**
+     * `TUNNEL_TOKEN` for `cloudflared tunnel run`. Stable for the tunnel's life,
+     * and a credential: declared in `secretOutputs` below.
+     */
     runToken: z.string(),
     hostnames: z.array(z.string()),
     /** True when this apply created the tunnel — the unit needs a restart. */
     createdTunnel: z.boolean(),
     changed: z.boolean(),
   }),
+  /**
+   * The run token lets its holder serve this tunnel's hostnames, so it is kept
+   * out of every printed message and out of `zbc apply --json` (ADR-0016). It
+   * was a plain output, written to that file verbatim.
+   *
+   * `'never'`, because the holder is a cloudflared that no apply reaches. An
+   * `ephemeral` tunnel is recreated on every apply and gets a new token each
+   * time, which that cloudflared would learn only by failing to connect, so the
+   * engine now refuses one before anything is applied.
+   */
+  secretOutputs: { runToken: { rotates: 'never' } },
   async apply(config, ctx) {
     const token = apiTokenFor(config.apiToken, ctx)
     assertHostnamesInZone(config.ingress, config.zone)
@@ -437,5 +458,39 @@ export const cloudflareTunnelModule = defineModule({
     console.log(
       `  Deleted tunnel "${config.tunnelName}" (${existing.id}); DNS records left in place`,
     )
+  },
+  actions: {
+    'store-run-token': {
+      description:
+        "Write the tunnel's run token into secrets.yaml under runTokenSecret, for a cloudflared that reads it from there",
+      async run(config, ctx) {
+        if (config.runTokenSecret === undefined) {
+          throw new Error(
+            'this instance names no place to keep the run token: set runTokenSecret to a secrets.yaml key.',
+          )
+        }
+        const token = apiTokenFor(config.apiToken, ctx)
+        const found = await cf<CfTunnel[]>(
+          token,
+          'GET',
+          `/accounts/${config.accountId}/cfd_tunnel?is_deleted=false&name=${encodeURIComponent(config.tunnelName)}`,
+        )
+        const tunnel = found.find((t) => t.name === config.tunnelName && !t.deleted_at)
+        if (!tunnel) {
+          throw new Error(
+            `Tunnel "${config.tunnelName}" does not exist yet. An action does not create it: apply this instance first.`,
+          )
+        }
+        const runToken = await cf<string>(
+          token,
+          'GET',
+          `/accounts/${config.accountId}/cfd_tunnel/${tunnel.id}/token`,
+        )
+        await ctx.storeSecret(config.runTokenSecret, runToken)
+        console.log(
+          `  Run token of "${config.tunnelName}" (${tunnel.id}) is under ${config.runTokenSecret}`,
+        )
+      },
+    },
   },
 })

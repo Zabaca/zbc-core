@@ -1,3 +1,4 @@
+import { createTestContext } from '../../src/testing'
 import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
@@ -534,5 +535,56 @@ describe('apiToken from a named secret', () => {
 
     expect(out.tunnelId).toBe(TUNNEL_ID)
     expect(new Set(tokens)).toEqual(new Set(['Bearer held-tok']))
+  })
+})
+
+describe('the run token is a credential', () => {
+  test('it is declared a secret output that never rotates, so an ephemeral tunnel is refused', () => {
+    expect(cloudflareTunnelModule.secretOutputs).toEqual({ runToken: { rotates: 'never' } })
+  })
+
+  const store = (over: Record<string, unknown>, world: World) => {
+    installFetch(world)
+    const actionCtx = createTestContext({ action: true, imports: ctx.imports })
+    const done = cloudflareTunnelModule.actions!['store-run-token']!.run(
+      cloudflareTunnelModule.configSchema.parse(instanceConfig(over)) as never,
+      actionCtx,
+    )
+    return { done, actionCtx }
+  }
+
+  test('store-run-token writes the token under the declared key and prints only the key', async () => {
+    const world = emptyWorld()
+    installFetch(world)
+    await apply(instanceConfig())
+    const lines: string[] = []
+    const real = console.log
+    console.log = (...args: unknown[]) => void lines.push(args.join(' '))
+    let stored: Record<string, string> = {}
+    try {
+      const { done, actionCtx } = store({ runTokenSecret: 'WS_TUNNEL_TOKEN' }, world)
+      await done
+      stored = actionCtx.secretsStored
+    } finally {
+      console.log = real
+    }
+    expect(stored).toEqual({ WS_TUNNEL_TOKEN: `run-token-for-${TUNNEL_ID}` })
+    expect(lines.join('\n')).toContain('WS_TUNNEL_TOKEN')
+    expect(lines.join('\n')).not.toContain('run-token-for-')
+  })
+
+  test('with no key declared it has nowhere to write, and calls nothing', async () => {
+    const world = emptyWorld()
+    const { done } = store({}, world)
+    await expect(done).rejects.toThrow(/runTokenSecret/)
+    expect(world.calls).toEqual([])
+  })
+
+  test('it does not create a tunnel: an absent one means apply first', async () => {
+    const world = emptyWorld()
+    const { done, actionCtx } = store({ runTokenSecret: 'WS_TUNNEL_TOKEN' }, world)
+    await expect(done).rejects.toThrow(/apply this instance first/)
+    expect(world.tunnels).toEqual([])
+    expect(actionCtx.secretsStored).toEqual({})
   })
 })
