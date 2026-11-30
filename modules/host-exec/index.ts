@@ -114,6 +114,11 @@ const executeOnThisMachine: Exec = (command, options) =>
       ],
       input: options?.input,
       timeout: options?.timeout,
+      // Passed explicitly because Bun's `execSync` runs the child with the
+      // environment the process STARTED with: a variable an instance file set
+      // on `process.env` afterwards (pointing a CLI at a config directory)
+      // never reached the command. Measured on Bun 1.3.14.
+      env: process.env,
       ...(options?.maxBuffer === undefined ? {} : { maxBuffer: options.maxBuffer }),
     }) ?? ''
   ).toString()

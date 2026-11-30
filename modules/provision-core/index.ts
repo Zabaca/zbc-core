@@ -12,6 +12,12 @@ import { resolveOutput } from '../../src/context'
 
 export const MARKER_DIR = '/var/lib/zbc-provision'
 
+/** A lower-case hex SHA-256: an image checksum, a schematic id. */
+export const SHA256_HEX = /^[0-9a-f]{64}$/
+
+/** Waits. Written once for the modules that poll. */
+export const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms))
+
 /** POSIX single-quote escaping: close, escape, reopen. */
 export const sq = (v: string) => `'${v.replace(/'/g, `'\\''`)}'`
 

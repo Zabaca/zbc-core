@@ -876,6 +876,28 @@ describe('the machine-only shape the vendored module could express', () => {
     expect(() => parse({ serviceTokenHeldElsewhere: true })).toThrow(/names none/)
   })
 
+  test('a secret another environment of the project keeps is stored there by mint, and the apply reads none', async () => {
+    const forHost = {
+      ...machine,
+      serviceTokenSecret: { environment: 'host', key: 'BRIDGE_DOOR_SECRET' },
+    }
+    const world = emptyWorld()
+    installFetch(world)
+
+    const minted = await act('mint', forHost)
+    expect(Object.keys(minted.secretsStored)).toEqual(['host/BRIDGE_DOOR_SECRET'])
+    expect(world.tokens).toHaveLength(1)
+
+    const bare = createTestContext({ secrets: {}, imports: ctx.imports })
+    const out = await apply(forHost, bare)
+    expect(out.clientId).toBe('cid.access')
+    expect(bare.secretsRead).toEqual([])
+
+    const rotated = await act('rotate', forHost)
+    expect(Object.keys(rotated.secretsStored)).toEqual(['host/BRIDGE_DOOR_SECRET'])
+    expect(() => parse({ ...machine, serviceTokenSecret: { environment: 'host' } })).toThrow()
+  })
+
   test('one Service Auth policy, the minted token, no cookie and no people', async () => {
     const world = emptyWorld()
     installFetch(world)

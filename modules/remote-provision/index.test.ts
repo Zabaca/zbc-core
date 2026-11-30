@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { buildSshArgs, pickHost } from './index'
+import { buildSshArgs, pickHost, runLocalCheck } from './index'
 
 describe('buildSshArgs', () => {
   test('never prompts — an apply has no one to answer a passphrase or a host-key question', () => {
@@ -49,5 +49,14 @@ describe('pickHost', () => {
 
   test('refuses an empty host list rather than reporting a confusing failure', async () => {
     await expect(pickHost([], async () => true)).rejects.toThrow(/no host/i)
+  })
+})
+
+describe('runLocalCheck', () => {
+  test('a passing check returns, a failing one stops with the command named and nothing sent', () => {
+    expect(() => runLocalCheck('true', process.cwd())).not.toThrow()
+    expect(() => runLocalCheck('exit 3', process.cwd())).toThrow(
+      /the local check failed \(exit 3\); nothing was sent to the host/,
+    )
   })
 })

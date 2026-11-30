@@ -22,6 +22,7 @@ import type {
   OutputOptions,
   OutputRef,
   SecretOptions,
+  StoreWhere,
 } from './types'
 
 /** `ctx.secret`, over a plain secrets record. */
@@ -150,6 +151,8 @@ export function createApplyContext(input: ApplyContextInput): ApplyContext {
 
 /** A secrets.yaml key: what sops, a shell and an env var can all spell. */
 const SECRET_KEY = /^[A-Za-z_][A-Za-z0-9_]*$/
+/** A directory name and nothing else: no separator, no `..`. */
+const ENVIRONMENT_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]*$/
 
 /**
  * `ctx.storeSecret`, over whatever writer the engine supplied.
@@ -161,8 +164,8 @@ const SECRET_KEY = /^[A-Za-z_][A-Za-z0-9_]*$/
  */
 export function storeSecretOver(
   input: ApplyContextInput,
-): (key: string, value: string) => Promise<void> {
-  return async (key, value) => {
+): (key: string, value: string, where?: StoreWhere) => Promise<void> {
+  return async (key, value, where) => {
     if (!input.storeSecret) {
       throw new Error(
         `ctx.storeSecret("${key}") was called outside an action. A secret is stored only by ` +
@@ -178,8 +181,14 @@ export function storeSecretOver(
     if (typeof value !== 'string' || value === '') {
       throw new Error(`ctx.storeSecret("${key}") was given no value to store`)
     }
-    await input.storeSecret(key, value)
-    input.secrets[key] = value
+    if (where !== undefined && !ENVIRONMENT_NAME.test(where.environment ?? '')) {
+      throw new Error(
+        `ctx.storeSecret("${key}"): "${String(where.environment)}" is not an environment name (a directory under environments/)`,
+      )
+    }
+    await input.storeSecret(key, value, where)
+    // Another environment's secret is not one this run can read.
+    if (where === undefined) input.secrets[key] = value
   }
 }
 

@@ -38,7 +38,7 @@ export interface TestApplyContext extends ApplyContext {
    * through either `output` or `outputValue`.
    */
   readonly outputsRead: string[]
-  /** What `ctx.storeSecret` was asked to store, by key. Empty unless `action`. */
+  /** What `ctx.storeSecret` was asked to store, by key (`<environment>/<key>` when stored into another environment). Empty unless `action`. */
   readonly secretsStored: Record<string, string>
 }
 
@@ -67,8 +67,8 @@ export function createTestContext(opts: TestContextOptions = {}): TestApplyConte
     projectRoot: opts.projectRoot ?? '/zbc-test-project',
     ...(opts.action
       ? {
-          storeSecret: async (key: string, value: string) => {
-            secretsStored[key] = value
+          storeSecret: async (key: string, value: string, where?: { environment: string }) => {
+            secretsStored[where ? `${where.environment}/${key}` : key] = value
           },
         }
       : {}),

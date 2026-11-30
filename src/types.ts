@@ -95,6 +95,12 @@ export interface ReadinessDeclaration<TConfig, TOutputs> {
  * `context.ts`), which is why the engine — and a test — may hand `apply` a
  * plain object and the module still gets `secret()` and `output()`.
  */
+/** Where `ctx.storeSecret` writes when it is not this environment's own file. */
+export interface StoreWhere {
+  /** Another environment of this project, by its directory name. */
+  environment: string
+}
+
 export interface ApplyContextInput {
   secrets: Record<string, string>
   imports: Record<string, unknown>
@@ -104,7 +110,7 @@ export interface ApplyContextInput {
    * engine supplies it to an action's body and to nothing else; see
    * `ApplyContext.storeSecret`.
    */
-  storeSecret?: (key: string, value: string) => Promise<void>
+  storeSecret?: (key: string, value: string, where?: StoreWhere) => Promise<void>
 }
 
 /** A `{ from, output }` reference into an imported instance's outputs. */
@@ -183,8 +189,14 @@ export interface ApplyContext extends ApplyContextInput {
    * checkout, on purpose, and leaves a diff to commit.
    *
    * After it resolves, `ctx.secret(key)` in the same run returns the new value.
+   *
+   * `where.environment` names another environment of this project, and the
+   * value goes into ITS secrets.yaml instead: for a credential minted against
+   * this environment's account and used by something another environment
+   * deploys (a bridge on a host of its own). `ctx.secret(key)` here does not
+   * see it, because this environment does not hold it.
    */
-  storeSecret(key: string, value: string): Promise<void>
+  storeSecret(key: string, value: string, where?: StoreWhere): Promise<void>
 }
 
 /**

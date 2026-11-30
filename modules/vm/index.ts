@@ -35,7 +35,7 @@ import { defineModule } from '../../src/define-module'
 // fed to it, which `host-exec` measured to be equivalent to its `'ignore'`; no
 // call site here has ever passed an input, so the parameter is gone rather than
 // carried over unused.
-const INCUS_MAX_BUFFER = 64 * 1024 * 1024
+export const INCUS_MAX_BUFFER = 64 * 1024 * 1024
 
 // ── Which daemon, and how a guest is named to it ────────────────────────────
 //
@@ -61,7 +61,7 @@ const INCUS_MAX_BUFFER = 64 * 1024 * 1024
 // set again (a payload on stdin, streamed to the console, minutes long). One
 // runner serving all three would have to be told which of the three it was on
 // every call, which is the same knowledge spread further, not collected.
-interface Daemon {
+export interface Daemon {
   /** Run an incus subcommand; `args` is everything after `incus`. Throws on a non-zero exit. */
   run: (args: string, timeout?: number) => string
   /** The same, where a non-zero exit is an answer rather than a failure — see `host-exec`. */
@@ -89,7 +89,7 @@ interface Daemon {
 // still has to be spelled out per guest, and it has to be: an unqualified name
 // means the default remote, so a forgotten `ref` is a well-formed command that
 // acts locally and reports success.
-const daemonFor = (target?: IncusTarget): Daemon => {
+export const daemonFor = (target?: IncusTarget): Daemon => {
   const invocation = incusCommand(target)
   // The same endpoint asked without a project. `remote` is kept because it
   // decides *which machine*; `project` is dropped because incus refuses it
@@ -303,7 +303,7 @@ export function pickIpv4(instance: unknown): string | null {
   return null
 }
 
-interface IncusInstance {
+export interface IncusInstance {
   name: string
   /** The incus project holding it. Present on every row of an `--all-projects` list. */
   project?: string
@@ -317,7 +317,7 @@ interface IncusInstance {
 // locally, and dropped rather than emitted so the local command is unchanged.
 // Names come back bare either way — a remote reports `dev-ws`, not
 // `build-host:dev-ws` — which is why the match below is still on config.name.
-function inspect(daemon: Daemon, name: string): IncusInstance | null {
+export function inspect(daemon: Daemon, name: string): IncusInstance | null {
   const { code, out } = daemon.runStatus(
     ['list', daemon.scope, '--format json'].filter(Boolean).join(' '),
   )
