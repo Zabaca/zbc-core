@@ -1004,6 +1004,58 @@ describe('the machine-only shape the vendored module could express', () => {
  * from `--json` or by hand. Minting and rotating are actions now, which store
  * the secret, and an apply neither creates the token nor sees its secret.
  */
+describe('a CLI older than the engine cannot store into another environment', () => {
+  const forHost = {
+    emails: [],
+    serviceTokenName: 'northfield-door',
+    serviceTokenSecret: { environment: 'host', key: 'DOOR_SECRET' },
+    sessionDuration: '0s',
+  }
+  /** A context as a CLI from before `{ environment }` builds it: storeSecret takes two arguments. */
+  function oldCliContext() {
+    const stored: Record<string, string> = {}
+    const base = createTestContext({ action: true, secrets: {}, imports: ctx.imports })
+    return {
+      stored,
+      ctx: {
+        ...base,
+        storeSecret: async (key: string, value: string) => {
+          stored[key] = value
+        },
+      },
+    }
+  }
+
+  test('mint and rotate refuse before Cloudflare is asked for anything', async () => {
+    const world = emptyWorld()
+    installFetch(world)
+    const old = oldCliContext()
+    await expect(
+      cloudflareAccessModule.actions!.mint!.run(parse(forHost), old.ctx),
+    ).rejects.toThrow(/older than the engine[\s\S]*Nothing was created or rotated/)
+    expect(world.tokens).toEqual([])
+
+    // A token that exists: rotate must leave its secret alive.
+    await act('mint', forHost)
+    const before = JSON.stringify(world.tokens)
+    await expect(
+      cloudflareAccessModule.actions!.rotate!.run(parse(forHost), old.ctx),
+    ).rejects.toThrow(/older than the engine/)
+    expect(JSON.stringify(world.tokens)).toBe(before)
+    expect(old.stored).toEqual({})
+  })
+
+  test('a secret kept in this environment is unaffected by the older CLI', async () => {
+    installFetch(emptyWorld())
+    const old = oldCliContext()
+    await cloudflareAccessModule.actions!.mint!.run(
+      parse({ ...forHost, serviceTokenSecret: 'DOOR_SECRET' }),
+      old.ctx,
+    )
+    expect(old.stored).toEqual({ DOOR_SECRET: 'SECRET-1' })
+  })
+})
+
 describe('the service token is minted and rotated by actions, and its secret is stored', () => {
   const door = {
     emails: [],

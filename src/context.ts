@@ -165,7 +165,7 @@ const ENVIRONMENT_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]*$/
 export function storeSecretOver(
   input: ApplyContextInput,
 ): (key: string, value: string, where?: StoreWhere) => Promise<void> {
-  return async (key, value, where) => {
+  const store = async (key: string, value: string, where?: StoreWhere): Promise<void> => {
     if (!input.storeSecret) {
       throw new Error(
         `ctx.storeSecret("${key}") was called outside an action. A secret is stored only by ` +
@@ -189,6 +189,54 @@ export function storeSecretOver(
     await input.storeSecret(key, value, where)
     // Another environment's secret is not one this run can read.
     if (where === undefined) input.secrets[key] = value
+  }
+  return Object.assign(store, { [STORES_IN_ENVIRONMENT]: true })
+}
+
+/**
+ * The mark on a `storeSecret` that honours `{ environment }`.
+ *
+ * The context is built by the CLI that is running, from the engine it carries,
+ * while the module calling `storeSecret` is the project's vendored one. A CLI
+ * from before the third argument existed drops it without a word: the secret
+ * lands in the environment being run and the module reports the one it named.
+ * So a function that takes the argument says so, with a registered symbol
+ * because the two copies of this file do not share a module scope.
+ */
+const STORES_IN_ENVIRONMENT = Symbol.for('zbc.storeSecret.environment')
+
+/**
+ * Whether `ctx.storeSecret(key, value, { environment })` will reach that
+ * environment. A module that kills a credential before storing its replacement
+ * asks this first, while the old one still works.
+ */
+export function canStoreInEnvironment(ctx: ApplyContext): boolean {
+  return (ctx.storeSecret as unknown as Record<symbol, unknown>)[STORES_IN_ENVIRONMENT] === true
+}
+
+/** What to run instead, said the same way wherever the old CLI is caught. */
+export const OLD_CLI_STORE =
+  'the zbc CLI running this is older than the engine vendored in this project and cannot store a ' +
+  'secret into another environment. Run it with the version .zbc-vendor.json records: ' +
+  '`bunx @zabaca/zbc@<that version> run …`.'
+
+/**
+ * A `storeSecret` from a CLI that drops `{ environment }`, made to say so.
+ *
+ * By the time it is called the secret has usually been shown once already, so
+ * it is not thrown away: it is stored where that CLI can store it, and the
+ * error says where that was.
+ */
+function refusingEnvironment(
+  inner: (key: string, value: string) => Promise<void>,
+): (key: string, value: string, where?: StoreWhere) => Promise<void> {
+  return async (key, value, where) => {
+    await inner(key, value)
+    if (where === undefined) return
+    throw new Error(
+      `ctx.storeSecret("${key}"): ${OLD_CLI_STORE}\n  The value was stored under ${key} in the ` +
+        `environment being run, NOT in "${where.environment}". Move it there by hand.`,
+    )
   }
 }
 
@@ -220,6 +268,12 @@ export function ensureApplyContext(ctx: ApplyContextInput | ApplyContext): Apply
   // The same, one release on: a full context from before `storeSecret`.
   if (typeof candidate.storeSecret !== 'function') {
     return { ...candidate, storeSecret: storeSecretOver(candidate) }
+  }
+  // A full context whose `storeSecret` predates `{ environment }`: an older CLI
+  // running this newer engine. Left alone it would file the secret in the wrong
+  // environment and say nothing.
+  if (!canStoreInEnvironment(candidate)) {
+    return { ...candidate, storeSecret: refusingEnvironment(candidate.storeSecret) }
   }
   return candidate
 }

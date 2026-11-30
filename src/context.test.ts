@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 import {
+  canStoreInEnvironment,
   createApplyContext,
   ensureApplyContext,
   resolveOutput,
@@ -307,5 +308,42 @@ describe('storeSecret', () => {
     const { storeSecret: _, ...older } = createApplyContext(input())
     const ctx = ensureApplyContext(older as never)
     await expect(ctx.storeSecret('K', 'v')).rejects.toThrow(/outside an action/)
+  })
+})
+
+describe('a storeSecret that honours { environment } says so, and one that does not is caught', () => {
+  test('the engine’s own context is marked, and stores where it is told', async () => {
+    const calls: unknown[][] = []
+    const ctx = createApplyContext({
+      secrets: {},
+      imports: {},
+      storeSecret: async (...args: unknown[]) => void calls.push(args),
+    } as never)
+    expect(canStoreInEnvironment(ctx)).toBe(true)
+    // Unchanged by normalization: the mark survives it.
+    expect(canStoreInEnvironment(ensureApplyContext(ctx))).toBe(true)
+    await ctx.storeSecret('KEY', 'v', { environment: 'host' })
+    expect(calls).toEqual([['KEY', 'v', { environment: 'host' }]])
+  })
+
+  test('a context from an older CLI keeps the secret and says which environment it really went to', async () => {
+    const stored: Record<string, string> = {}
+    const full = createApplyContext({ secrets: {}, imports: {} } as never)
+    const old = ensureApplyContext({
+      ...full,
+      storeSecret: async (key: string, value: string) => {
+        stored[key] = value
+      },
+    })
+    expect(canStoreInEnvironment(old)).toBe(false)
+
+    await old.storeSecret('HERE', 'a')
+    expect(stored).toEqual({ HERE: 'a' })
+
+    await expect(old.storeSecret('THERE', 'b', { environment: 'host' })).rejects.toThrow(
+      /older than the engine[\s\S]*NOT in "host"/,
+    )
+    // Shown once by its provider, so it is not dropped.
+    expect(stored.THERE).toBe('b')
   })
 })

@@ -1,6 +1,7 @@
 export { defineModule } from './define-module'
 export { defineConfig } from './config'
 export {
+  canStoreInEnvironment,
   createApplyContext,
   ensureApplyContext,
   resolveOutput,

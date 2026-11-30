@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import { canStoreInEnvironment, OLD_CLI_STORE } from '../../src/context'
 import { defineModule } from '../../src/define-module'
 import type { ApplyContext } from '../../src/types'
 import { cf } from '../cloudflare-api'
@@ -1186,6 +1187,20 @@ async function storeClientId(
   }
 }
 
+/**
+ * Before a token is made or its secret replaced: can the new secret reach the
+ * environment the config names? An older CLI cannot store there, and finding
+ * that out after Cloudflare has answered leaves the holder with a dead secret.
+ */
+function assertStoreReaches(ctx: ApplyContext, environment: string | undefined): void {
+  if (environment !== undefined && !canStoreInEnvironment(ctx)) {
+    throw new Error(
+      `serviceTokenSecret names the ${environment} environment, and ${OLD_CLI_STORE} ` +
+        'Nothing was created or rotated.',
+    )
+  }
+}
+
 export const cloudflareAccessModule = defineModule({
   name: 'cloudflare-access',
   configSchema,
@@ -1654,6 +1669,7 @@ export const cloudflareAccessModule = defineModule({
         'Create the service token named by serviceTokenName and store its client secret under serviceTokenSecret',
       async run(config, ctx) {
         const { name, secretKey, clientIdKey, environment, place } = mintedToken(config)
+        assertStoreReaches(ctx, environment)
         const token = resolveAccessToken(config.apiToken, ctx)
         const account = `/accounts/${config.accountId}`
         const existing = await findServiceToken(token, account, name)
@@ -1683,6 +1699,7 @@ export const cloudflareAccessModule = defineModule({
       irreversible: true,
       async run(config, ctx) {
         const { name, secretKey, clientIdKey, environment, place } = mintedToken(config)
+        assertStoreReaches(ctx, environment)
         const token = resolveAccessToken(config.apiToken, ctx)
         const account = `/accounts/${config.accountId}`
         const svc = await findServiceToken(token, account, name)
