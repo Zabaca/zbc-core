@@ -11,6 +11,13 @@ interface ZbcConfig {
     url: string
     /** The audience a GitHub Actions token is minted for. Default: the URL's origin. */
     audience?: string
+    /**
+     * A secret name, e.g. `CLOUDFLARE_ROOT_TOKEN`. The broker holds the root
+     * token and secrets.yaml carries none: a module that mints a token with
+     * the secret of this name has the broker make the call. An environment
+     * variable of the same name is the root itself, and is used instead.
+     */
+    rootToken?: string
   }
 }
 
