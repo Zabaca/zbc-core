@@ -548,6 +548,20 @@ describe('routeUrl', () => {
  * module says a route must not live. These pin the other way: the route stays
  * in the instance and reaches wrangler in the file it deploys.
  */
+/** Run `fn` and return what it wrote with console.warn. */
+const warnings = async (fn: () => unknown): Promise<string[]> => {
+  const seen: string[] = []
+  const original = console.warn
+  console.warn = (...args: unknown[]) => void seen.push(args.join(' '))
+  try {
+    await fn()
+  } finally {
+    console.warn = original
+  }
+  return seen
+}
+const entry = (zoneName: string) => [{ pattern: 'api.example.com/*', zoneName }]
+
 describe('cloudflare apply: a route may name its zone', () => {
   const PLAIN_CONFIG = `{
   // The package's own config declares no route: routes are the instance's.
@@ -793,6 +807,335 @@ describe('cloudflare apply: a route may name its zone', () => {
 
     test('an empty pattern', () => {
       expect(refusal([{ pattern: '', zoneName: 'example.com' }])).toContain('pattern')
+    })
+  })
+
+  describe('a zone name that looks like a subdomain warns, and is never refused', () => {
+    test('a subdomain warns at config time, naming the domain it may be under', async () => {
+      let message = ''
+      const seen = await warnings(() => (message = refusal(entry('api.example.com'))))
+      expect(message).toBe('')
+      expect(seen).toHaveLength(1)
+      expect(seen[0]).toContain('looks like a subdomain of "example.com"')
+    })
+
+    test('a subdomain of a two-part suffix warns too', async () => {
+      const seen = await warnings(() => refusal(entry('api.example.co.uk')))
+      expect(seen[0]).toContain('"example.co.uk"')
+    })
+
+    test('names the check cannot tell from a subdomain are accepted, with the same warning', async () => {
+      // Real zones: a name under a suffix the check does not know, or an
+      // Enterprise subdomain zone. The check cannot see which, so it never refuses.
+      for (const name of ['example.asn.au', 'example.school.nz', 'example.eu.com']) {
+        let message = 'unset'
+        await warnings(() => (message = refusal(entry(name))))
+        expect(message).toBe('')
+      }
+    })
+
+    test('a registered domain does not warn', async () => {
+      for (const name of ['example.com', 'example.co.uk', 'example.com.au', 'example.de']) {
+        expect(await warnings(() => refusal(entry(name)))).toEqual([])
+      }
+    })
+
+    test('a zone name that is a pattern is still refused', () => {
+      expect(refusal(entry('example.com/*'))).toContain('zoneName')
+    })
+
+    test('a subdomain read from an import warns when applied, and the deploy goes ahead', async () => {
+      let outcome: Awaited<ReturnType<typeof runApply>> | undefined
+      const seen = await warnings(async () => {
+        outcome = await runApply({
+          wranglerConfig: PLAIN_CONFIG,
+          config: {
+            routes: [
+              { pattern: 'api.example.com/*', zoneName: { from: 'zone', output: 'zoneName' } },
+            ],
+          },
+          imports: { zone: { zoneName: 'api.example.com' } },
+        })
+      })
+      expect(outcome!.error).toBeUndefined()
+      expect(outcome!.configs[0].routes).toEqual([
+        { pattern: 'api.example.com/*', zone_name: 'api.example.com' },
+      ])
+      expect(seen.some((w) => w.includes('looks like a subdomain'))).toBe(true)
+    })
+  })
+
+  /**
+   * A package a build tool wrote a config for. The Vite plugin builds the Worker
+   * into `dist/<name>/` with a wrangler config beside it and points
+   * `.wrangler/deploy/config.json` at that config; a plain deploy follows the
+   * pointer, and one given `--config` does not. The source config of such a
+   * package is a shell (no `main`, bindings with other values), so a zoned
+   * route patched into it would deploy the shell.
+   */
+  describe('a package with a built config', () => {
+    const SOURCE_CONFIG = `{
+  "name": "my-worker",
+  "compatibility_date": "2026-01-01",
+  "d1_databases": [{ "binding": "DB", "database_id": "source-placeholder" }],
+}`
+    const BUILT = {
+      name: 'my-worker',
+      main: 'index.js',
+      assets: { directory: '../client' },
+      compatibility_date: '2026-01-01',
+      d1_databases: [{ binding: 'DB', database_id: 'built-placeholder' }],
+      kv_namespaces: [{ binding: 'CACHE', id: 'built-kv' }],
+    }
+    /** Write the built config and the pointer the way the Vite plugin does. */
+    const built =
+      (
+        config: Record<string, unknown> = BUILT,
+        pointerTarget = '../../dist/my_worker/wrangler.json',
+      ) =>
+      (root: string) => {
+        fs.mkdirSync(path.join(root, 'dist', 'my_worker'), { recursive: true })
+        fs.writeFileSync(
+          path.join(root, 'dist', 'my_worker', 'wrangler.json'),
+          JSON.stringify(config),
+        )
+        fs.mkdirSync(path.join(root, '.wrangler', 'deploy'), { recursive: true })
+        fs.writeFileSync(
+          path.join(root, '.wrangler', 'deploy', 'config.json'),
+          JSON.stringify({ configPath: pointerTarget }),
+        )
+      }
+    const configArg = (calls: WranglerCall[]) => {
+      const argv = deployCall(calls)?.argv ?? []
+      return argv[argv.indexOf('--config') + 1]
+    }
+
+    test('the zoned routes are patched into the built config, written beside it', async () => {
+      const { error, calls, configs, root } = await runApply({
+        wranglerConfig: SOURCE_CONFIG,
+        prepare: built(),
+        config: { routes: [{ pattern: 'api.example.com/*', zoneName: 'example.com' }] },
+      })
+      expect(error).toBeUndefined()
+      expect(configs).toHaveLength(1)
+      // What the build produced is what deploys: its entry, assets and bindings.
+      expect(configs[0].main).toBe('index.js')
+      expect(configs[0].assets).toEqual({ directory: '../client' })
+      expect(configs[0].d1_databases).toEqual([{ binding: 'DB', database_id: 'built-placeholder' }])
+      expect(configs[0].kv_namespaces).toEqual([{ binding: 'CACHE', id: 'built-kv' }])
+      expect(configs[0].routes).toEqual([
+        { pattern: 'api.example.com/*', zone_name: 'example.com' },
+      ])
+      // Beside the built config, so its relative paths still resolve, and gone after.
+      const generated = configArg(calls)
+      expect(fs.realpathSync(path.dirname(generated))).toBe(
+        fs.realpathSync(path.join(root, 'dist', 'my_worker')),
+      )
+      expect(fs.existsSync(generated)).toBe(false)
+      // The built config itself is untouched.
+      expect(
+        JSON.parse(fs.readFileSync(path.join(root, 'dist', 'my_worker', 'wrangler.json'), 'utf8')),
+      ).toEqual(BUILT)
+      expect(routeFlags(calls)).toEqual([])
+    })
+
+    test('bindings are patched into the built config too', async () => {
+      const { error, configs } = await runApply({
+        wranglerConfig: SOURCE_CONFIG,
+        prepare: built(),
+        config: {
+          bindings: [{ type: 'd1_databases', binding: 'DB', field: 'database_id', value: 'db-1' }],
+          routes: [{ pattern: 'api.example.com/*', zoneId: '0123456789abcdef0123456789abcdef' }],
+        },
+      })
+      expect(error).toBeUndefined()
+      expect((configs[0].d1_databases as Array<Record<string, string>>)[0].database_id).toBe('db-1')
+      expect(configs[0].main).toBe('index.js')
+    })
+
+    test('a binding the built config does not declare fails before wrangler runs', async () => {
+      const { error, calls } = await runApply({
+        wranglerConfig: SOURCE_CONFIG,
+        prepare: built({ name: 'my-worker', main: 'index.js' }),
+        config: {
+          bindings: [{ type: 'd1_databases', binding: 'DB', field: 'database_id', value: 'db-1' }],
+        },
+      })
+      expect(error!.message).toContain('DB')
+      expect(calls).toHaveLength(0)
+    })
+
+    test('plain patterns still go as --route, and the pointer is left to wrangler', async () => {
+      const { error, calls, configs } = await runApply({
+        wranglerConfig: SOURCE_CONFIG,
+        prepare: built(),
+        config: { routes: ['api.example.com/*'] },
+      })
+      expect(error).toBeUndefined()
+      expect(configs).toHaveLength(0)
+      expect(routeFlags(calls)).toEqual(['api.example.com/*'])
+      expect(deployCall(calls)!.argv).not.toContain('--config')
+    })
+
+    test('a package with no pointer still patches its own wrangler.jsonc', async () => {
+      const { error, configs } = await runApply({
+        wranglerConfig: SOURCE_CONFIG,
+        config: { routes: [{ pattern: 'api.example.com/*', zoneName: 'example.com' }] },
+      })
+      expect(error).toBeUndefined()
+      expect(configs[0].main).toBeUndefined()
+      expect((configs[0].d1_databases as Array<Record<string, string>>)[0].database_id).toBe(
+        'source-placeholder',
+      )
+    })
+
+    test('the built config needs no wrangler.jsonc beside it', async () => {
+      const { error, configs } = await runApply({
+        prepare: built(),
+        config: { routes: [{ pattern: 'api.example.com/*', zoneName: 'example.com' }] },
+      })
+      expect(error).toBeUndefined()
+      expect(configs[0].main).toBe('index.js')
+    })
+
+    test('wranglerEnv is not passed with the built config, which has only the one environment', async () => {
+      const { error, calls, configs } = await runApply({
+        wranglerConfig: SOURCE_CONFIG,
+        prepare: built({ ...BUILT, targetEnvironment: 'preview' }),
+        config: {
+          wranglerEnv: 'preview',
+          routes: [{ pattern: 'api.example.com/*', zoneName: 'example.com' }],
+        },
+      })
+      expect(error).toBeUndefined()
+      expect(deployCall(calls)!.argv).not.toContain('--env')
+      expect(configs[0].routes).toEqual([
+        { pattern: 'api.example.com/*', zone_name: 'example.com' },
+      ])
+    })
+
+    test('wranglerEnv still goes to wrangler when no config is generated', async () => {
+      const { error, calls } = await runApply({
+        wranglerConfig: SOURCE_CONFIG,
+        prepare: built({ ...BUILT, targetEnvironment: 'preview' }),
+        config: { wranglerEnv: 'preview', routes: ['api.example.com/*'] },
+      })
+      expect(error).toBeUndefined()
+      const argv = deployCall(calls)!.argv
+      expect(argv[argv.indexOf('--env') + 1]).toBe('preview')
+    })
+
+    test('a build for another environment is refused before wrangler runs', async () => {
+      const { error, calls } = await runApply({
+        wranglerConfig: SOURCE_CONFIG,
+        prepare: built({ ...BUILT, targetEnvironment: 'production' }),
+        config: {
+          wranglerEnv: 'preview',
+          routes: [{ pattern: 'api.example.com/*', zoneName: 'example.com' }],
+        },
+      })
+      expect(error!.message).toContain('production')
+      expect(error!.message).toContain('preview')
+      expect(calls).toHaveLength(0)
+    })
+
+    test('a build made without CLOUDFLARE_ENV is production, and a preview apply of it is refused', async () => {
+      // No targetEnvironment: wrangler would take this config's name and routes
+      // whatever --env says, deploying over the production worker.
+      for (const routes of [
+        [{ pattern: 'api.example.com/*', zoneName: 'example.com' }],
+        ['a.example.com/*'],
+      ]) {
+        const { error, calls } = await runApply({
+          wranglerConfig: SOURCE_CONFIG,
+          prepare: built(),
+          config: { wranglerEnv: 'preview', routes },
+        })
+        expect(error!.message).toContain('preview')
+        expect(error!.message).toContain('production')
+        expect(calls).toHaveLength(0)
+      }
+    })
+
+    test('a build for an environment is refused by an instance that names none', async () => {
+      const { error, calls } = await runApply({
+        wranglerConfig: SOURCE_CONFIG,
+        prepare: built({ ...BUILT, targetEnvironment: 'preview' }),
+        config: { routes: [{ pattern: 'api.example.com/*', zoneName: 'example.com' }] },
+      })
+      expect(error!.message).toContain('preview')
+      expect(calls).toHaveLength(0)
+    })
+
+    test('a build made without CLOUDFLARE_ENV serves an instance that names none, or production', async () => {
+      for (const wranglerEnv of [undefined, 'production']) {
+        const { error } = await runApply({
+          wranglerConfig: SOURCE_CONFIG,
+          prepare: built(),
+          config: {
+            wranglerEnv,
+            routes: [{ pattern: 'api.example.com/*', zoneName: 'example.com' }],
+          },
+        })
+        expect(error).toBeUndefined()
+      }
+    })
+
+    test('an assets-only build: the copy is not written into the assets directory', async () => {
+      const ASSETS_ONLY = {
+        name: 'my-worker',
+        compatibility_date: '2026-01-01',
+        assets: { directory: '.' },
+      }
+      const { error, calls, configs, root } = await runApply({
+        prepare: (r) => {
+          const dir = path.join(r, 'dist', 'client')
+          fs.mkdirSync(dir, { recursive: true })
+          fs.writeFileSync(path.join(dir, 'wrangler.json'), JSON.stringify(ASSETS_ONLY))
+          fs.writeFileSync(path.join(dir, 'index.html'), '<html></html>')
+          fs.mkdirSync(path.join(r, '.wrangler', 'deploy'), { recursive: true })
+          fs.writeFileSync(
+            path.join(r, '.wrangler', 'deploy', 'config.json'),
+            JSON.stringify({ configPath: '../../dist/client/wrangler.json' }),
+          )
+        },
+        config: { routes: [{ pattern: 'api.example.com/*', zoneName: 'example.com' }] },
+      })
+      expect(error).toBeUndefined()
+      const assetsDir = fs.realpathSync(path.join(root, 'dist', 'client'))
+      const generated = configArg(calls)
+      // Outside the assets directory, so wrangler uploads the same files as before.
+      const rel = path.relative(assetsDir, fs.realpathSync(path.dirname(generated)))
+      expect(rel.startsWith('..')).toBe(true)
+      // The patched copy still points at the same assets.
+      expect(
+        fs.realpathSync(
+          configs[0].assets ? (configs[0].assets as { directory: string }).directory : '',
+        ),
+      ).toBe(assetsDir)
+      expect(configs[0].routes).toEqual([
+        { pattern: 'api.example.com/*', zone_name: 'example.com' },
+      ])
+      // The assets directory holds what it held, and the copy is gone.
+      expect(fs.readdirSync(assetsDir).toSorted()).toEqual(['index.html', 'wrangler.json'])
+      expect(fs.existsSync(generated)).toBe(false)
+    })
+
+    test('a pointer to a config that is not there is refused, naming both', async () => {
+      const { error, calls } = await runApply({
+        wranglerConfig: SOURCE_CONFIG,
+        prepare: (root) => {
+          fs.mkdirSync(path.join(root, '.wrangler', 'deploy'), { recursive: true })
+          fs.writeFileSync(
+            path.join(root, '.wrangler', 'deploy', 'config.json'),
+            JSON.stringify({ configPath: '../../dist/gone/wrangler.json' }),
+          )
+        },
+        config: { routes: [{ pattern: 'api.example.com/*', zoneName: 'example.com' }] },
+      })
+      expect(error!.message).toContain('config.json')
+      expect(error!.message).toContain('does not exist')
+      expect(calls).toHaveLength(0)
     })
   })
 })

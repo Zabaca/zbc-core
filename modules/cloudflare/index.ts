@@ -342,6 +342,33 @@ const routeSchema = z.union([
 
 type RouteEntry = z.infer<typeof routeSchema>
 
+/**
+ * Second labels that sit under a country code as part of the public suffix
+ * (`co.uk`, `com.au`, `or.jp`). Only a hint: no public suffix list ships with
+ * this module, so the subdomain check below can be wrong (`example.asn.au`,
+ * `example.eu.com`, an Enterprise subdomain zone) and therefore only warns.
+ */
+const COUNTRY_SECOND_LEVELS = new Set([
+  'co',
+  'com',
+  'org',
+  'net',
+  'gov',
+  'edu',
+  'ac',
+  'or',
+  'ne',
+  'go',
+  'gob',
+  'nom',
+  'ltd',
+  'plc',
+  'me',
+  'sch',
+  'mil',
+  'id',
+])
+
 /** What is wrong with a zone name, or undefined: a bare domain, not a pattern or a URL. */
 function zoneNameProblem(value: string): string | undefined {
   return /^[^\s/*:]+\.[^\s/*:]+$/.test(value)
@@ -349,11 +376,37 @@ function zoneNameProblem(value: string): string | undefined {
     : `\`zoneName\` is the zone's name alone, e.g. \`example.com\`, and "${value}" is not one`
 }
 
+/**
+ * A warning for a zone name that looks like a subdomain, or undefined.
+ * Cloudflare has no zone for a subdomain outside an Enterprise subdomain
+ * setup, and refuses only at deploy; but whether a name is one is not
+ * knowable without the public suffix list, so this is read as a hint, never
+ * as a refusal.
+ */
+export function zoneNameWarning(value: string): string | undefined {
+  if (zoneNameProblem(value)) return undefined
+  const labels = value.split('.')
+  const last = labels[labels.length - 1]!
+  const keep = last.length === 2 && COUNTRY_SECOND_LEVELS.has(labels[labels.length - 2]!) ? 3 : 2
+  if (labels.length <= keep) return undefined
+  return (
+    `\`zoneName\` "${value}" looks like a subdomain of "${labels.slice(-keep).join('.')}". ` +
+    `A zone is usually a registered domain, and Cloudflare refuses a route in a zone it does not have; ` +
+    `ignore this if "${value}" is the zone's own name (an Enterprise subdomain zone, or a public suffix this check does not know)`
+  )
+}
+
 /** What is wrong with a zone id, or undefined: Cloudflare's ids are 32 hex characters. */
 function zoneIdProblem(value: string): string | undefined {
   return /^[0-9a-f]{32}$/i.test(value)
     ? undefined
     : `\`zoneId\` is the zone's 32-character id and "${value}" is not one; to give the zone by name, use \`zoneName\``
+}
+
+/** Print the subdomain warning for a route's zone name, if it earns one. */
+function warnZoneName(pattern: string, zoneName: string): void {
+  const warning = zoneNameWarning(zoneName)
+  if (warning) console.warn(`  Warning: routes entry "${pattern}": ${warning}`)
 }
 
 /** Every refusal of a `routes` entry that can be read without an import. */
@@ -396,6 +449,7 @@ function refineRoutes(routes: RouteEntry[], ctx: z.RefinementCtx): void {
     if (typeof route.zoneName === 'string') {
       const problem = zoneNameProblem(route.zoneName)
       if (problem) refuse(problem, 'zoneName')
+      else warnZoneName(route.pattern, route.zoneName)
     }
     if (typeof route.zoneId === 'string') {
       const problem = zoneIdProblem(route.zoneId)
@@ -428,6 +482,7 @@ function resolveRoute(entry: RouteEntry, ctx: ApplyContext): WranglerRoute {
         `routes entry "${pattern}": ${problem} (read from the "${given.output}" output of "${given.from}")`,
       )
     }
+    if (key === 'zoneName') warnZoneName(pattern, value)
     return value
   }
   return entry.zoneId !== undefined
@@ -771,6 +826,77 @@ function patchBindings(
   }
 }
 
+/**
+ * The config a build tool wrote for this package, or undefined when there is
+ * none. The Vite plugin builds the Worker and writes a wrangler config beside
+ * it, then points `.wrangler/deploy/config.json` (next to the package's own
+ * config) at it with `{ "configPath": "<relative path>" }`; a plain
+ * `wrangler deploy` follows the pointer, a deploy given `--config` does not.
+ *
+ * The built config holds one environment, chosen at build time (none chosen
+ * is production). An instance asking for a different one is refused, rather
+ * than deploying one environment's build as another's.
+ */
+function builtConfigOf(workdir: string, wranglerEnv?: string): string | undefined {
+  const pointer = path.join(workdir, '.wrangler', 'deploy', 'config.json')
+  if (!fs.existsSync(pointer)) return undefined
+  const readJsonc = <T>(file: string): T => {
+    try {
+      return JSON.parse(stripTrailingCommas(stripJsoncComments(fs.readFileSync(file, 'utf8')))) as T
+    } catch (e) {
+      throw new Error(`${file} is not valid JSON: ${(e as Error).message}`, { cause: e })
+    }
+  }
+  const target = readJsonc<{ configPath?: unknown }>(pointer).configPath
+  if (typeof target !== 'string' || target === '') {
+    throw new Error(`${pointer} has no "configPath": it names the config the build wrote`)
+  }
+  const built = path.resolve(path.dirname(pointer), target)
+  if (!fs.existsSync(built)) {
+    throw new Error(
+      `${pointer} points at ${built}, which does not exist: the build did not write it, or the pointer is left over from an earlier build`,
+    )
+  }
+  //    A build records its environment as `targetEnvironment` only when one
+  //    was selected (CLOUDFLARE_ENV), so a build made without one has none and
+  //    is the production build. It must match: wrangler takes the name and
+  //    routes of the built config whatever `--env` says, so a preview apply
+  //    of a production build would deploy over the production worker.
+  const targeted = readJsonc<{ targetEnvironment?: unknown }>(built).targetEnvironment
+  const builtFor = typeof targeted === 'string' && targeted !== '' ? targeted : 'production'
+  const wanted = wranglerEnv || 'production'
+  if (builtFor !== wanted) {
+    throw new Error(
+      `wranglerEnv is ${wranglerEnv ? `"${wranglerEnv}"` : 'unset (production)'} but the package was built for ${targeted ? `"${targeted}"` : 'production (no CLOUDFLARE_ENV)'} (${built}): build it with ${wranglerEnv ? `CLOUDFLARE_ENV=${wranglerEnv}` : 'no CLOUDFLARE_ENV'} to match`,
+    )
+  }
+  return built
+}
+
+/**
+ * Where the patched copy of `configPath` goes: beside it, so the relative
+ * paths in it (main, the assets directory) still resolve. The exception is a
+ * config that sits inside its own assets directory (an assets-only Vite build
+ * writes `dist/client/wrangler.json` with `directory: "."`): a copy there would
+ * be uploaded as a public file. That copy goes in the directory above the
+ * assets directory instead, with the assets directory and `main` made
+ * absolute in `parsed` so they resolve from there.
+ */
+function generatedConfigPath(configPath: string, parsed: Record<string, unknown>): string {
+  const here = path.dirname(configPath)
+  const assets = parsed.assets as { directory?: unknown } | undefined
+  if (typeof assets?.directory === 'string') {
+    const assetsDir = path.resolve(here, assets.directory)
+    const rel = path.relative(assetsDir, here)
+    if (!rel.startsWith('..') && !path.isAbsolute(rel)) {
+      assets.directory = assetsDir
+      if (typeof parsed.main === 'string') parsed.main = path.resolve(here, parsed.main)
+      return path.join(path.dirname(assetsDir), 'wrangler.zbc-generated.json')
+    }
+  }
+  return path.join(here, 'wrangler.zbc-generated.json')
+}
+
 /** One Worker custom domain as the account-level API lists it. */
 export interface LiveCustomDomain {
   id: string
@@ -1084,7 +1210,17 @@ export const cloudflareModule = defineModule({
      * wrangler config (the copy `bindings` are patched into) and no `--route`
      * is passed. That needs a wrangler.jsonc/wrangler.json, and it means what
      * `--route` means: the list replaces any `routes`/`route` the deployed
-     * block of the file declares. A list of plain patterns is passed as
+     * block of the file declares.
+     * When a build tool (the Vite plugin) pointed `.wrangler/deploy/config.json`
+     * at a config it built, that built config is the one patched, with the
+     * copy written beside it (or above the assets directory, when the config
+     * sits inside that), so the deploy keeps what the build produced (its
+     * entry, assets and bindings); `wranglerEnv` then has to match the
+     * environment the package was built for (a build made without
+     * `CLOUDFLARE_ENV` is production's), and is not passed to wrangler with
+     * the copy. `zoneName` is the registered domain (`example.com`); a name
+     * that looks like a subdomain prints a warning, not a refusal. A list of
+     * plain patterns is passed as
      * `--route`, as before. wrangler's own `--zone`/`--zone-id` flags are not
      * used: they are experimental, absent from older wranglers, and cannot mix
      * zoned and plain routes.
@@ -1190,34 +1326,49 @@ export const cloudflareModule = defineModule({
 
     // 2b. bindings and zoned routes: wrangler has no CLI flag for a binding
     //     identifier or for a route's zone, so patch a generated copy of the
-    //     package's wrangler config and deploy with --config. Written next to
-    //     the original so relative paths (main, assets dir) still resolve;
+    //     config the deploy would read and deploy with --config. Written next
+    //     to the original so relative paths (main, assets dir) still resolve;
     //     comments don't survive the round-trip, but the file is throwaway
     //     (deleted after deploy).
+    //
+    //     "The config the deploy would read" is the package's wrangler config,
+    //     or, for a package a build tool (the Vite plugin) wrote a config for
+    //     and pointed `.wrangler/deploy/config.json` at, that built config:
+    //     --config bypasses the pointer, so patching the source copy would ship
+    //     the source's entry, assets and bindings in place of what was built.
     let generatedConfig: string | undefined
+    //     With the built config, wrangler is not handed `--env`: the
+    //     environment was chosen when the package was built, and the config
+    //     has none of its own to select.
+    let builtConfig = false
     //     The declared custom domains are read from the same parse, before the
     //     bindings are patched in and before anything deploys, so a config that
     //     cannot be read stops the apply while nothing has changed.
     let declaredDomains: string[] | undefined
+    const built = builtConfigOf(workdir, config.wranglerEnv)
     if (resolvedBindings.length > 0 || routesInConfig || config.pruneCustomDomains) {
-      const configPath = ['wrangler.jsonc', 'wrangler.json']
-        .map((f) => path.join(workdir, f))
-        .find((f) => fs.existsSync(f))
+      const configPath =
+        built ??
+        ['wrangler.jsonc', 'wrangler.json']
+          .map((f) => path.join(workdir, f))
+          .find((f) => fs.existsSync(f))
       if (!configPath) {
         throw new Error(
           `bindings, a \`routes\` entry that names its zone and pruneCustomDomains require a wrangler.jsonc/wrangler.json in ${config.workdir} (wrangler.toml is not supported)`,
         )
       }
+      builtConfig = built !== undefined
       const parsed = JSON.parse(
         stripTrailingCommas(stripJsoncComments(fs.readFileSync(configPath, 'utf8'))),
       ) as Record<string, unknown>
+      const blockEnv = builtConfig ? undefined : config.wranglerEnv
       if (config.pruneCustomDomains) {
-        declaredDomains = declaredCustomDomains(parsed, config.wranglerEnv)
+        declaredDomains = declaredCustomDomains(parsed, blockEnv)
       }
       if (resolvedBindings.length > 0 || routesInConfig) {
-        patchBindings(parsed, resolvedBindings, config.wranglerEnv)
-        if (routesInConfig) patchRoutes(parsed, resolvedRoutes, config.wranglerEnv)
-        generatedConfig = path.join(workdir, 'wrangler.zbc-generated.json')
+        patchBindings(parsed, resolvedBindings, blockEnv)
+        if (routesInConfig) patchRoutes(parsed, resolvedRoutes, blockEnv)
+        generatedConfig = generatedConfigPath(configPath, parsed)
         fs.writeFileSync(generatedConfig, JSON.stringify(parsed, null, 2))
       }
     }
@@ -1228,7 +1379,9 @@ export const cloudflareModule = defineModule({
     //    name (per-PR preview workers); both omitted = the package's default.
     const deployArgs = ['deploy']
     if (generatedConfig) deployArgs.push('--config', generatedConfig)
-    if (config.wranglerEnv) deployArgs.push('--env', config.wranglerEnv)
+    if (config.wranglerEnv && !(builtConfig && generatedConfig)) {
+      deployArgs.push('--env', config.wranglerEnv)
+    }
     if (config.workerName) deployArgs.push('--name', config.workerName)
     if (config.immediateContainerRollout) deployArgs.push('--containers-rollout', 'immediate')
     if (!routesInConfig) {
@@ -1239,7 +1392,13 @@ export const cloudflareModule = defineModule({
     //    `secret put` after it made a new version the containers the deploy
     //    had already rolled never saw, so a secret new in this apply reached
     //    them only on the next one.
-    const secretsWithDeploy = resolvedSecrets.length > 0 && deployTakesSecretsFile(workdir, env)
+    let secretsWithDeploy: boolean
+    try {
+      secretsWithDeploy = resolvedSecrets.length > 0 && deployTakesSecretsFile(workdir, env)
+    } catch (e) {
+      if (generatedConfig) fs.rmSync(generatedConfig, { force: true })
+      throw e
+    }
     console.log(
       `  Deploying via wrangler (in ${config.workdir})${config.wranglerEnv ? ` [env: ${config.wranglerEnv}]` : ''}${config.workerName ? ` [name: ${config.workerName}]` : ''}${config.immediateContainerRollout ? ' [immediate container rollout]' : ''}${resolvedRoutes.length ? ` [routes: ${resolvedRoutes.map(describeRoute).join(', ')}]` : ''}${resolvedVars.length ? ` [vars: ${resolvedVars.map((v) => v.name).join(', ')}]` : ''}${secretsWithDeploy ? ` [secrets: ${resolvedSecrets.map((v) => v.name).join(', ')}]` : ''}${resolvedBindings.length ? ` [bindings: ${resolvedBindings.map((b) => `${b.type}.${b.binding}.${b.field}→${b.value}`).join(', ')}]` : ''}`,
     )
