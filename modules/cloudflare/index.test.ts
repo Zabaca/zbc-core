@@ -31,6 +31,15 @@ import { cloudflareModule, declaredCustomDomains, routeUrl, undeclaredCustomDoma
  *     That last rule is the bug being tested: a stub that ignored it would let
  *     a module passing BOTH flags look correct.
  *
+ *   - `deploy --help` → a help text naming `--secrets-file`, as wrangler's
+ *     does, unless `$STUB_NO_SECRETS_FILE` is set (a wrangler too old for it).
+ *   - `deploy --secrets-file <path>` → the file's contents are logged, since
+ *     the module deletes it the moment the deploy returns.
+ *
+ * `$STUB_DEPLOY_FAIL` makes a deploy exit 1 after reading its secrets file;
+ * `$STUB_DEPLOY_SLEEP` makes it mark `<log>.started` and wait, so a signal can
+ * arrive while the deploy runs.
+ *
  * `$STUB_SECRET_SILENT` makes `secret put` print nothing (exit 0 anyway, as
  * wrangler does when it silently creates a draft worker) and
  * `$STUB_SECRET_WORKER` forces the script in the `Creating …` line, so the
@@ -50,15 +59,35 @@ input="$(cat)"
 flag_name=""
 flag_env=""
 flag_config=""
+flag_secrets=""
+flag_help=""
 prev=""
 for arg in "$@"; do
   case "$prev" in
     --name) flag_name="$arg" ;;
     --env) flag_env="$arg" ;;
     --config) flag_config="$arg" ;;
+    --secrets-file) flag_secrets="$arg" ;;
   esac
+  [ "$arg" = "--help" ] && flag_help=1
   prev="$arg"
 done
+
+if [ "$1" = "deploy" ] && [ -n "$flag_help" ]; then
+  printf 'wrangler deploy [PATH]\n'
+  printf '      --var  A key-value pair to be injected into the script as a variable\n'
+  [ -n "$STUB_NO_SECRETS_FILE" ] || printf '      --secrets-file  Path to a file containing secrets to upload with the version\n'
+  exit 0
+fi
+
+if [ -n "$flag_secrets" ]; then
+  {
+    printf '<<<SECRETS\n'
+    cat "$flag_secrets"
+    printf '\nSECRETS>>>\n'
+    ls -l "$flag_secrets" | cut -c1-10
+  } >> "$STUB_LOG"
+fi
 
 # Record the config file wrangler was actually handed, contents and all: the
 # generated copy is deleted the moment deploy returns, so this log is the only
@@ -76,6 +105,14 @@ if [ "$1" = "deploy" ]; then
   if [ -n "$flag_name" ]; then script="$flag_name"
   elif [ -n "$flag_env" ]; then script="my-worker-$flag_env"
   else script=my-worker
+  fi
+  if [ -n "$STUB_DEPLOY_SLEEP" ]; then
+    : > "$STUB_LOG.started"
+    exec sleep 30
+  fi
+  if [ -n "$STUB_DEPLOY_FAIL" ]; then
+    printf 'Error: the upload was rejected\\n' >&2
+    exit 1
   fi
   printf 'Total Upload: 1 KiB / gzip: 1 KiB\\n'
   printf 'Deployed %s triggers (1.23 sec)\\n' "$script"
@@ -128,6 +165,17 @@ function parseConfigs(log: string): Array<Record<string, unknown>> {
   return configs
 }
 
+/** The `--secrets-file` contents the stub was handed, parsed, in call order. */
+function parseSecretsFiles(log: string): Array<Record<string, string>> {
+  const files: Array<Record<string, string>> = []
+  const re = /<<<SECRETS\n([\s\S]*?)\nSECRETS>>>/g
+  let m: RegExpExecArray | null
+  while ((m = re.exec(log)) !== null) {
+    files.push(JSON.parse(m[1]) as Record<string, string>)
+  }
+  return files
+}
+
 const createdRoots: string[] = []
 const stubEnvKeys = new Set<string>()
 
@@ -153,11 +201,15 @@ async function runApply(opts: {
   wranglerConfig?: string
   /** Run against the freshly-created project root before `apply` (e.g. `git init`). */
   prepare?: (root: string) => void
+  /** Started alongside `apply`, awaited after it: for a signal while it runs. */
+  during?: (where: { logPath: string }) => Promise<void>
 }): Promise<{
   result?: { deployUrl: string }
   error?: Error
   calls: WranglerCall[]
   configs: Array<Record<string, unknown>>
+  secretsFiles: Array<Record<string, string>>
+  log: string
   root: string
 }> {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cf-stub-'))
@@ -195,13 +247,23 @@ async function runApply(opts: {
 
   let result: { deployUrl: string } | undefined
   let error: Error | undefined
+  const during = opts.during?.({ logPath })
   try {
     result = (await cloudflareModule.apply(config, ctx)) as { deployUrl: string }
   } catch (e) {
     error = e as Error
   }
+  await during
   const log = fs.existsSync(logPath) ? fs.readFileSync(logPath, 'utf8') : ''
-  return { result, error, calls: parseCalls(log), configs: parseConfigs(log), root }
+  return {
+    result,
+    error,
+    calls: parseCalls(log),
+    configs: parseConfigs(log),
+    secretsFiles: parseSecretsFiles(log),
+    log,
+    root,
+  }
 }
 
 /** Run `destroy` against the same stubbed workdir; capture calls even on throw. */
@@ -243,7 +305,16 @@ async function runDestroy(opts: {
   return { error, calls: parseCalls(log) }
 }
 
-const deployCall = (calls: WranglerCall[]) => calls.find((c) => c.argv[0] === 'deploy')
+const deployCall = (calls: WranglerCall[]) =>
+  calls.find((c) => c.argv[0] === 'deploy' && !c.argv.includes('--help'))
+/** The path a deploy was handed with `--secrets-file`, if any. */
+const secretsFileArg = (calls: WranglerCall[]) => {
+  const argv = deployCall(calls)?.argv ?? []
+  const i = argv.indexOf('--secrets-file')
+  return i >= 0 ? argv[i + 1] : undefined
+}
+/** A wrangler too old for `deploy --secrets-file`. */
+const OLD_WRANGLER = { STUB_NO_SECRETS_FILE: '1' }
 const secretCalls = (calls: WranglerCall[]) =>
   calls.filter((c) => c.argv[0] === 'secret' && c.argv[1] === 'put')
 
@@ -258,12 +329,29 @@ describe('cloudflare apply: sanity', () => {
 })
 
 describe('cloudflare apply: plain-name resolution (secrets.yaml)', () => {
-  test('workerSecrets plain name → secret put with value piped via stdin', async () => {
-    const { error, calls } = await runApply({
+  test('workerSecrets plain name → uploaded with the deploy, in a file only the deploy reads', async () => {
+    const { error, calls, secretsFiles, log } = await runApply({
       config: { workerSecrets: ['MY_SECRET'] },
       secrets: { MY_SECRET: 's3cr3t' },
     })
     expect(error).toBeUndefined()
+    expect(secretsFiles).toEqual([{ MY_SECRET: 's3cr3t' }])
+    expect(secretCalls(calls)).toHaveLength(0)
+    // Readable by this user alone, and gone once the deploy returned.
+    expect(log).toContain('-rw-------')
+    expect(fs.existsSync(secretsFileArg(calls)!)).toBe(false)
+    // The value is in the file, never on the deploy command line.
+    expect(deployCall(calls)?.argv.join(' ')).not.toContain('s3cr3t')
+  })
+
+  test('workerSecrets plain name, older wrangler → secret put with value piped via stdin', async () => {
+    const { error, calls } = await runApply({
+      config: { workerSecrets: ['MY_SECRET'] },
+      secrets: { MY_SECRET: 's3cr3t' },
+      stubEnv: OLD_WRANGLER,
+    })
+    expect(error).toBeUndefined()
+    expect(secretsFileArg(calls)).toBeUndefined()
     const secrets = secretCalls(calls)
     expect(secrets).toHaveLength(1)
     expect(secrets[0].argv).toEqual(['secret', 'put', 'MY_SECRET'])
@@ -299,10 +387,21 @@ describe('cloudflare apply: import-reference resolution (ctx.imports)', () => {
     expect(deploy!.argv[i + 1]).toBe('DB_URL:libsql://x.turso.io')
   })
 
-  test('workerSecrets { name, from, output } → secret put NAME with value via stdin', async () => {
+  test('workerSecrets { name, from, output } → uploaded with the deploy under NAME', async () => {
+    const { error, calls, secretsFiles } = await runApply({
+      config: { workerSecrets: [{ name: 'DB_TOKEN', from: 'main-db', output: 'authToken' }] },
+      imports: { 'main-db': { databaseUrl: 'libsql://x.turso.io', authToken: 'tok-123' } },
+    })
+    expect(error).toBeUndefined()
+    expect(secretsFiles).toEqual([{ DB_TOKEN: 'tok-123' }])
+    expect(deployCall(calls)?.argv.join(' ')).not.toContain('tok-123')
+  })
+
+  test('workerSecrets { name, from, output }, older wrangler → secret put NAME via stdin', async () => {
     const { error, calls } = await runApply({
       config: { workerSecrets: [{ name: 'DB_TOKEN', from: 'main-db', output: 'authToken' }] },
       imports: { 'main-db': { databaseUrl: 'libsql://x.turso.io', authToken: 'tok-123' } },
+      stubEnv: OLD_WRANGLER,
     })
     expect(error).toBeUndefined()
     const secrets = secretCalls(calls)
@@ -488,16 +587,17 @@ describe('cloudflare apply: a secret lands on the script that was deployed', () 
   test('workerName + wranglerEnv → secret put targets --name alone', async () => {
     const { error, calls } = await runApply({
       config: {
-        workerName: 'foothill-metabolic',
+        workerName: 'acme-widgets',
         wranglerEnv: 'production',
         workerSecrets: ['GCAL_TOKEN'],
       },
       secrets: { GCAL_TOKEN: 'g-tok' },
+      stubEnv: OLD_WRANGLER,
     })
     expect(error).toBeUndefined()
     const secret = secretCalls(calls)[0]
-    // Both flags together would target `foothill-metabolic-production`.
-    expect(secret.argv).toEqual(['secret', 'put', 'GCAL_TOKEN', '--name', 'foothill-metabolic'])
+    // Both flags together would target `acme-widgets-production`.
+    expect(secret.argv).toEqual(['secret', 'put', 'GCAL_TOKEN', '--name', 'acme-widgets'])
     // The deploy call is unchanged: `deploy` honours --name alongside --env.
     expect(deployCall(calls)!.argv).toContain('--env')
     expect(deployCall(calls)!.argv).toContain('--name')
@@ -510,6 +610,7 @@ describe('cloudflare apply: a secret lands on the script that was deployed', () 
     const { error, calls } = await runApply({
       config: { wranglerEnv: 'preview', workerSecrets: ['MY_SECRET'] },
       secrets: { MY_SECRET: 's3cr3t' },
+      stubEnv: OLD_WRANGLER,
     })
     expect(error).toBeUndefined()
     expect(secretCalls(calls)[0].argv).toEqual(['secret', 'put', 'MY_SECRET', '--env', 'preview'])
@@ -528,7 +629,7 @@ describe('cloudflare apply: a silent secret push is a failed apply', () => {
     const { error } = await runApply({
       config: { workerSecrets: ['MY_SECRET'] },
       secrets: { MY_SECRET: 's3cr3t' },
-      stubEnv: { STUB_SECRET_SILENT: '1' },
+      stubEnv: { ...OLD_WRANGLER, STUB_SECRET_SILENT: '1' },
     })
     expect(error).toBeDefined()
     expect(error!.message).toContain('MY_SECRET')
@@ -536,19 +637,205 @@ describe('cloudflare apply: a silent secret push is a failed apply', () => {
 
   test('secret put reporting a different worker than the deploy → apply throws, naming both', async () => {
     const { error } = await runApply({
-      config: { workerName: 'foothill-metabolic', workerSecrets: ['GCAL_TOKEN'] },
+      config: { workerName: 'acme-widgets', workerSecrets: ['GCAL_TOKEN'] },
       secrets: { GCAL_TOKEN: 'g-tok' },
-      // The deploy created `foothill-metabolic`; wrangler reports it wrote the
+      // The deploy created `acme-widgets`; wrangler reports it wrote the
       // secret to the name the OLD both-flags call would have produced. The
       // module cannot generate this any more, so the stub forces it; the guard
       // is what stands between a future regression and another silent apply.
-      stubEnv: { STUB_SECRET_WORKER: 'foothill-metabolic-production' },
+      stubEnv: { ...OLD_WRANGLER, STUB_SECRET_WORKER: 'acme-widgets-production' },
     })
     expect(error).toBeDefined()
     // Names the script it wrote to, the script the deploy created, and the key.
-    expect(error!.message).toContain('"foothill-metabolic-production"')
-    expect(error!.message).toContain('"foothill-metabolic"')
+    expect(error!.message).toContain('"acme-widgets-production"')
+    expect(error!.message).toContain('"acme-widgets"')
     expect(error!.message).toContain('GCAL_TOKEN')
+  })
+})
+
+/**
+ * zbc#23: a secret new in this apply reaches the containers this apply rolls.
+ *
+ * The deploy with `--containers-rollout immediate` restarts the containers on
+ * the version it creates. A `secret put` after it makes a later version those
+ * containers never saw, so the secret arrived only with the next apply. The
+ * secrets now ride on the deploy that rolls them.
+ */
+describe('cloudflare apply: secrets ride on the deploy that rolls the containers', () => {
+  test('an immediate rollout and the secrets are one deploy call, with no push after it', async () => {
+    const { error, calls, secretsFiles } = await runApply({
+      config: {
+        immediateContainerRollout: true,
+        workerSecrets: ['RUNNER_TOKEN', { name: 'DB_TOKEN', from: 'main-db', output: 'authToken' }],
+      },
+      secrets: { RUNNER_TOKEN: 'r-tok' },
+      imports: { 'main-db': { authToken: 'tok-123' } },
+    })
+    expect(error).toBeUndefined()
+    const deploy = deployCall(calls)!
+    expect(deploy.argv.join(' ')).toContain('--containers-rollout immediate')
+    expect(deploy.argv).toContain('--secrets-file')
+    expect(secretsFiles).toEqual([{ RUNNER_TOKEN: 'r-tok', DB_TOKEN: 'tok-123' }])
+    expect(secretCalls(calls)).toHaveLength(0)
+  })
+
+  test('with no secrets, wrangler is not asked whether it takes them', async () => {
+    const { error, calls } = await runApply({ config: { immediateContainerRollout: true } })
+    expect(error).toBeUndefined()
+    expect(calls.map((c) => c.argv.join(' '))).toEqual(['deploy --containers-rollout immediate'])
+  })
+
+  test('an older wrangler still gets every secret, after the deploy, and the apply says why', async () => {
+    const lines: string[] = []
+    const log = console.log
+    console.log = (...args: unknown[]) => lines.push(args.join(' '))
+    try {
+      const { error, calls } = await runApply({
+        config: { immediateContainerRollout: true, workerSecrets: ['RUNNER_TOKEN'] },
+        secrets: { RUNNER_TOKEN: 'r-tok' },
+        stubEnv: OLD_WRANGLER,
+      })
+      expect(error).toBeUndefined()
+      expect(deployCall(calls)!.argv).not.toContain('--secrets-file')
+      expect(secretCalls(calls).map((c) => c.stdin)).toEqual(['r-tok'])
+    } finally {
+      console.log = log
+    }
+    expect(lines.join('\n')).toContain('no `deploy --secrets-file`')
+  })
+})
+
+/** Everything written to the console while `body` runs. */
+async function consoleOutput(body: () => Promise<void>): Promise<string> {
+  const lines: string[] = []
+  const saved = { log: console.log, error: console.error, warn: console.warn }
+  const take = (...args: unknown[]) => void lines.push(args.map(String).join(' '))
+  console.log = take
+  console.error = take
+  console.warn = take
+  try {
+    await body()
+  } finally {
+    Object.assign(console, saved)
+  }
+  return lines.join('\n')
+}
+
+/**
+ * The secrets file holds every secret in clear for the length of a deploy, so
+ * it must be gone on every way out: success (above), a failed deploy, and a
+ * signal (GitHub sends SIGTERM when a job is cancelled, and a self-hosted
+ * runner's temp folder persists). And the value reaches nothing a person or a
+ * log reads: not the console, not the error a failed deploy throws.
+ */
+describe('cloudflare apply: the secrets file does not outlive the deploy', () => {
+  const VALUE = 'invented-secret-value-91827'
+
+  /** Run `body` with the temp folder pointed at an empty one; returns what was left in it. */
+  async function leftover(body: () => Promise<void>): Promise<string[]> {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cf-tmp-'))
+    createdRoots.push(tmp)
+    const before = process.env.TMPDIR
+    process.env.TMPDIR = tmp
+    try {
+      await body()
+    } finally {
+      if (before === undefined) delete process.env.TMPDIR
+      else process.env.TMPDIR = before
+    }
+    return fs.readdirSync(tmp).filter((f) => f.startsWith('zbc-secrets-'))
+  }
+
+  test('a failed deploy leaves nothing on disk and its error and the console never carry the value', async () => {
+    let error: Error | undefined
+    let log = ''
+    let calls: WranglerCall[] = []
+    let said = ''
+    const left = await leftover(async () => {
+      said = await consoleOutput(async () => {
+        ;({ error, log, calls } = await runApply({
+          config: { workerSecrets: ['MY_SECRET'] },
+          secrets: { MY_SECRET: VALUE },
+          stubEnv: { STUB_DEPLOY_FAIL: '1' },
+        }))
+      })
+    })
+    expect(error).toBeDefined()
+    expect(error!.message).toContain('the upload was rejected')
+    expect(error!.message).not.toContain(VALUE)
+    expect(said).not.toContain(VALUE)
+    expect(said).toContain('MY_SECRET') // the name is announced, never the value
+    // The deploy did read the file (so this is the failure path, not a skip).
+    expect(log).toContain(VALUE)
+    expect(fs.existsSync(secretsFileArg(calls)!)).toBe(false)
+    expect(left).toEqual([])
+  })
+
+  test('a successful deploy keeps the value out of the console too', async () => {
+    let said = ''
+    const left = await leftover(async () => {
+      said = await consoleOutput(async () => {
+        const { error } = await runApply({
+          config: { workerSecrets: ['MY_SECRET'] },
+          secrets: { MY_SECRET: VALUE },
+        })
+        expect(error).toBeUndefined()
+      })
+    })
+    expect(said).not.toContain(VALUE)
+    expect(left).toEqual([])
+  })
+
+  for (const signal of ['SIGTERM', 'SIGHUP'] as const) {
+    test(`${signal} while the deploy runs removes the file at once, stops wrangler and fails the apply`, async () => {
+      const handlersBefore = process.listenerCount(signal)
+      let error: Error | undefined
+      let calls: WranglerCall[] = []
+      let log = ''
+      let existedWhenSignalled = false
+      let secretsPath: string | undefined
+      const left = await leftover(async () => {
+        ;({ error, calls, log } = await runApply({
+          config: { workerSecrets: ['MY_SECRET'] },
+          secrets: { MY_SECRET: VALUE },
+          stubEnv: { STUB_DEPLOY_SLEEP: '1' },
+          during: async ({ logPath }) => {
+            const started = `${logPath}.started`
+            for (let i = 0; i < 400 && !fs.existsSync(started); i++) {
+              await new Promise((r) => setTimeout(r, 25))
+            }
+            // The deploy is running and holds the file: now the signal.
+            const dirs = fs.readdirSync(os.tmpdir()).filter((f) => f.startsWith('zbc-secrets-'))
+            existedWhenSignalled = dirs.length === 1
+            secretsPath = dirs[0]
+            process.emit(signal)
+          },
+        }))
+      })
+      expect(existedWhenSignalled).toBe(true)
+      expect(secretsPath).toBeDefined()
+      expect(error).toBeDefined()
+      expect(error!.message).toContain(signal)
+      expect(error!.message).not.toContain(VALUE)
+      expect(log).toContain(VALUE)
+      expect(fs.existsSync(secretsFileArg(calls)!)).toBe(false)
+      expect(left).toEqual([])
+      // The handlers it added are gone again: a later signal takes the default.
+      expect(process.listenerCount(signal)).toBe(handlersBefore)
+    })
+  }
+
+  test('a failure after the folder is made (here, a value JSON cannot hold) leaves no folder behind', async () => {
+    let error: Error | undefined
+    const left = await leftover(async () => {
+      ;({ error } = await runApply({
+        config: { workerSecrets: ['MY_SECRET'] },
+        // Not a string: serialising it throws after mkdtemp, before the write.
+        secrets: { MY_SECRET: 10n as unknown as string },
+      }))
+    })
+    expect(error).toBeDefined()
+    expect(left).toEqual([])
   })
 })
 

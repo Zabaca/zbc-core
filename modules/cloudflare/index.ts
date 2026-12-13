@@ -1,6 +1,7 @@
 import * as path from 'node:path'
 import * as fs from 'node:fs'
-import { execSync, spawnSync } from 'node:child_process'
+import * as os from 'node:os'
+import { execSync, spawn, spawnSync } from 'node:child_process'
 import { z } from 'zod'
 import { defineModule } from '../../src/define-module'
 import type { ApplyContext } from '../../src/types'
@@ -78,12 +79,101 @@ function wrangler(workdir: string, args: string[], env: NodeJS.ProcessEnv, input
     maxBuffer: 64 * 1024 * 1024,
   })
   const combined = `${res.stdout?.toString() ?? ''}\n${res.stderr?.toString() ?? ''}`
-  if (res.status !== 0 || res.error) {
-    throw new Error(
-      `wrangler ${args.join(' ')} failed (exit ${res.status}):\n${combined.trim() || res.error?.message}`,
-    )
-  }
+  if (res.status !== 0 || res.error) throw wranglerFailure(args, res.status, combined, res.error)
   return combined
+}
+
+function wranglerFailure(
+  args: string[],
+  status: number | null,
+  combined: string,
+  error?: Error,
+): Error {
+  return new Error(
+    `wrangler ${args.join(' ')} failed (exit ${status}):\n${combined.trim() || error?.message}`,
+  )
+}
+
+const INTERRUPT_SIGNALS: NodeJS.Signals[] = ['SIGTERM', 'SIGINT', 'SIGHUP']
+
+/**
+ * `wrangler()` for a run that holds a file which must not outlive it (the
+ * deploy's secrets file). `spawnSync` blocks the event loop, so a signal
+ * (GitHub sends SIGTERM to a cancelled job; a self-hosted runner's temp
+ * folder persists) would not reach a JS handler until wrangler had finished.
+ * This one is async: on SIGTERM, SIGINT or SIGHUP it calls `cleanup`
+ * synchronously, stops wrangler (SIGKILL after 5 seconds if it ignores
+ * SIGTERM) and fails with an error naming the signal, so the caller's
+ * `finally` runs too. A SIGKILL cannot be caught; nothing can clean up after it.
+ */
+function wranglerInterruptible(
+  workdir: string,
+  args: string[],
+  env: NodeJS.ProcessEnv,
+  cleanup: () => void,
+): Promise<string> {
+  const { cmd, pre } = resolveWrangler(workdir)
+  return new Promise((resolve, reject) => {
+    const child = spawn(cmd, [...pre, ...args], { cwd: workdir, env })
+    const out: Buffer[] = []
+    const err: Buffer[] = []
+    child.stdout.on('data', (d: Buffer) => out.push(d))
+    child.stderr.on('data', (d: Buffer) => err.push(d))
+    child.stdin.end()
+    let interrupted: NodeJS.Signals | undefined
+    let killTimer: ReturnType<typeof setTimeout> | undefined
+    const onSignal = (sig: NodeJS.Signals) => {
+      if (interrupted) return
+      interrupted = sig
+      cleanup()
+      child.kill('SIGTERM')
+      killTimer = setTimeout(() => child.kill('SIGKILL'), 5000)
+      killTimer.unref()
+    }
+    const handlers = INTERRUPT_SIGNALS.map((sig) => {
+      const h = () => onSignal(sig)
+      process.on(sig, h)
+      return [sig, h] as const
+    })
+    const done = () => {
+      for (const [sig, h] of handlers) process.off(sig, h)
+      if (killTimer) clearTimeout(killTimer)
+    }
+    child.on('error', (e) => {
+      done()
+      reject(wranglerFailure(args, null, '', e))
+    })
+    // An interrupted run settles on 'exit' (a grandchild holding the pipes
+    // open must not hold the cleanup up); any other on 'close', once the
+    // output is complete.
+    child.on('exit', () => {
+      if (!interrupted) return
+      done()
+      reject(new Error(`wrangler ${args[0]} stopped: this process received ${interrupted}`))
+    })
+    child.on('close', (status) => {
+      if (interrupted) return
+      done()
+      const combined = `${Buffer.concat(out).toString()}\n${Buffer.concat(err).toString()}`
+      if (status !== 0) reject(wranglerFailure(args, status, combined))
+      else resolve(combined)
+    })
+  })
+}
+
+/**
+ * Whether this wrangler uploads secrets with the deploy itself
+ * (`wrangler deploy --secrets-file`), read from its own help rather than from
+ * a version number, since `^4.0.0` lets a project lock any 4.x. A wrangler that
+ * cannot say (the help run fails) is treated as one without it: the apply then
+ * pushes secrets after the deploy, as every version before this one did.
+ */
+function deployTakesSecretsFile(workdir: string, env: NodeJS.ProcessEnv): boolean {
+  try {
+    return wrangler(workdir, ['deploy', '--help'], env).includes('--secrets-file')
+  } catch {
+    return false
+  }
 }
 
 /**
@@ -609,13 +699,17 @@ export const cloudflareModule = defineModule({
     /** Optional local build run before deploy (e.g. `vite build` for assets). */
     build: buildSchema.optional(),
     /**
-     * Worker secrets to push after deploy. Each entry is either a plain name
+     * Worker secrets. Each entry is either a plain name
      * (a key in this environment's secrets.yaml, becoming a Worker secret
      * binding of the same name (read at runtime as `env.<NAME>`)), a
      * `{ name, secret }` pair exposing a secrets.yaml key under a different
      * name, or a `{ name, from, output }` reference into an imported
      * instance's outputs.
-     * Pushed via `wrangler secret put` with the value piped through stdin.
+     * Uploaded with the deploy itself (`wrangler deploy --secrets-file`, a
+     * file only the deploy reads, deleted when it returns, fails or is cancelled), so the version the
+     * deploy creates, and any container it rolls, already has every secret.
+     * A wrangler without that flag gets them by `wrangler secret put` after
+     * the deploy, the value piped through stdin.
      */
     workerSecrets: z.array(workerValueSchema).default([]),
     /**
@@ -762,7 +856,8 @@ export const cloudflareModule = defineModule({
      * (own name/domain/bindings) from the same package, without a separate
      * wrangler config. Omit for the top-level (production) worker.
      *
-     * The secret push follows only when `workerName` is NOT set: with both,
+     * On a wrangler without `deploy --secrets-file`, the secret push follows
+     * only when `workerName` is NOT set: with both,
      * wrangler's secret commands would concatenate the two into a
      * `<workerName>-<wranglerEnv>` script (see step 4 of `apply`), so `--name`
      * is passed alone and the push resolves the TOP-LEVEL wrangler config. An
@@ -864,10 +959,11 @@ export const cloudflareModule = defineModule({
     // 2. Resolve every workerVars/workerSecrets entry BEFORE deploy so a bad
     //    reference (unknown import, missing output/secret) fails fast, without
     //    leaving a deployed-but-unconfigured worker. `resolveWorkerValue` is
-    //    pure: only the wrangler pushes below have side effects. --var values
-    //    additionally ship as part of `wrangler deploy` itself (not a follow-up
-    //    call); secrets are pushed after deploy (step 4) since the script must
-    //    exist first.
+    //    pure: only the wrangler calls below have side effects. --var values
+    //    and secrets ship as part of `wrangler deploy` itself (step 3), so the
+    //    version it creates, and the container rollout it starts, carry them;
+    //    on a wrangler too old for that, secrets are pushed after the deploy
+    //    (step 4), since `secret put` needs the script to exist.
     const resolvedVars = config.workerVars.map((entry) =>
       resolveWorkerValue(entry, ctx, 'workerVars'),
     )
@@ -933,14 +1029,48 @@ export const cloudflareModule = defineModule({
     if (config.immediateContainerRollout) deployArgs.push('--containers-rollout', 'immediate')
     for (const route of config.routes) deployArgs.push('--route', route)
     for (const { name, value } of resolvedVars) deployArgs.push('--var', `${name}:${value}`)
+    //    Secrets go with the deploy when wrangler can take them (zbc#23): a
+    //    `secret put` after it made a new version the containers the deploy
+    //    had already rolled never saw, so a secret new in this apply reached
+    //    them only on the next one.
+    const secretsWithDeploy = resolvedSecrets.length > 0 && deployTakesSecretsFile(workdir, env)
     console.log(
-      `  Deploying via wrangler (in ${config.workdir})${config.wranglerEnv ? ` [env: ${config.wranglerEnv}]` : ''}${config.workerName ? ` [name: ${config.workerName}]` : ''}${config.immediateContainerRollout ? ' [immediate container rollout]' : ''}${config.routes.length ? ` [routes: ${config.routes.join(', ')}]` : ''}${resolvedVars.length ? ` [vars: ${resolvedVars.map((v) => v.name).join(', ')}]` : ''}${resolvedBindings.length ? ` [bindings: ${resolvedBindings.map((b) => `${b.type}.${b.binding}.${b.field}→${b.value}`).join(', ')}]` : ''}`,
+      `  Deploying via wrangler (in ${config.workdir})${config.wranglerEnv ? ` [env: ${config.wranglerEnv}]` : ''}${config.workerName ? ` [name: ${config.workerName}]` : ''}${config.immediateContainerRollout ? ' [immediate container rollout]' : ''}${config.routes.length ? ` [routes: ${config.routes.join(', ')}]` : ''}${resolvedVars.length ? ` [vars: ${resolvedVars.map((v) => v.name).join(', ')}]` : ''}${secretsWithDeploy ? ` [secrets: ${resolvedSecrets.map((v) => v.name).join(', ')}]` : ''}${resolvedBindings.length ? ` [bindings: ${resolvedBindings.map((b) => `${b.type}.${b.binding}.${b.field}→${b.value}`).join(', ')}]` : ''}`,
     )
+    //    The file is JSON in a directory of its own, readable by this user
+    //    alone. It cannot go over stdin (`--secrets-file /dev/stdin`): wrangler
+    //    reads the path with readFileSync, which works on macOS, but node hands
+    //    a child's stdin pipe over as a socket and on Linux opening that through
+    //    /dev/stdin fails (ENXIO, checked on node 22). So the file exists for
+    //    the length of the deploy, and goes when the deploy returns, fails,
+    //    or this process is told to stop (wranglerInterruptible).
+    let secretsDir: string | undefined
+    const removeSecretsDir = () => {
+      if (secretsDir) fs.rmSync(secretsDir, { recursive: true, force: true })
+    }
     let out: string
     try {
-      out = wrangler(workdir, deployArgs, env)
+      if (secretsWithDeploy) {
+        secretsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'zbc-secrets-'))
+        const secretsFile = path.join(secretsDir, 'secrets.json')
+        fs.writeFileSync(
+          secretsFile,
+          JSON.stringify(
+            Object.fromEntries(resolvedSecrets.map(({ name, value }) => [name, value])),
+          ),
+          { mode: 0o600 },
+        )
+        deployArgs.push('--secrets-file', secretsFile)
+      }
+      out = secretsWithDeploy
+        ? await wranglerInterruptible(workdir, deployArgs, env, () => {
+            removeSecretsDir()
+            if (generatedConfig) fs.rmSync(generatedConfig, { force: true })
+          })
+        : wrangler(workdir, deployArgs, env)
     } finally {
       if (generatedConfig) fs.rmSync(generatedConfig, { force: true })
+      removeSecretsDir()
     }
     // Success theater guard: wrangler can exit 0 without actually deploying
     // (the --bun incident above). Require the deploy confirmation line, and
@@ -961,11 +1091,19 @@ export const cloudflareModule = defineModule({
     const deployUrl = urlMatch?.[0] ?? routeUrl(config.routes)
     console.log(`  Deployed: ${deployUrl || '(URL not parsed; see wrangler output)'}`)
 
-    // 4. Push Worker secrets (after deploy: the script must exist first).
-    //    Already resolved in step 2, so a misconfigured reference never reaches
-    //    this point. Value piped via stdin so it never lands in a command
-    //    string or the log.
-    for (const { name, value } of resolvedSecrets) {
+    // 4. Only for a wrangler without `deploy --secrets-file`: push Worker
+    //    secrets after the deploy (the script must exist first). Already
+    //    resolved in step 2, so a misconfigured reference never reaches this
+    //    point. Value piped via stdin so it never lands in a command string or
+    //    the log.
+    if (!secretsWithDeploy && resolvedSecrets.length > 0) {
+      console.log(
+        '  This wrangler has no `deploy --secrets-file`, so secrets are pushed after the deploy: ' +
+          'a container it rolled starts without a secret this apply adds, until the next apply. ' +
+          'Update wrangler to upload them with the deploy.',
+      )
+    }
+    for (const { name, value } of secretsWithDeploy ? [] : resolvedSecrets) {
       // --name and --env are mutually exclusive HERE, unlike on deploy: the
       // secret commands resolve their target through wrangler's
       // `getLegacyScriptName`, which CONCATENATES the two:
@@ -1025,7 +1163,7 @@ export const cloudflareModule = defineModule({
       }
     }
 
-    // 5. Read the deploy id back. After the secrets: each push is a new
+    // 5. Read the deploy id back. After any secret push: each push is a new
     //    version of the script, and the one that must answer is the last.
     const deployId = config.deployIdVar
       ? resolvedVars.find((v) => v.name === config.deployIdVar)?.value
