@@ -299,6 +299,182 @@ export function routeUrl(routes: string[]): string {
 }
 
 /**
+ * A route's zone: the value itself, or a `{ from, output }` reference into an
+ * imported instance's outputs (a `cloudflare-zone`'s `zoneId` or `zoneName`),
+ * as `cloudflare-email`'s `zoneId` takes it.
+ */
+const routeZoneSchema = z.union([
+  z.string(),
+  z.object({
+    /** Instance name; must be listed in this instance's `imports`. */
+    from: z.string(),
+    /** Which output of that instance holds the zone's id or name. */
+    output: z.string(),
+  }),
+])
+
+/**
+ * One `routes` entry: a pattern, or a pattern that names its zone.
+ *
+ * The shapes are wrangler's own route shapes, minus the custom domain (see
+ * `routes` for why that one is left out): a simple route is a string, a zone
+ * name route is `{ pattern, zone_name }`, a zone id route `{ pattern, zone_id }`.
+ * The keys are spelled as this module spells every other key, and rendered to
+ * wrangler's by `resolveRoute`.
+ *
+ * The object is read loosely here and judged in `refineRoutes`, so a refusal is
+ * one sentence about the entry instead of zod's account of a union that did
+ * not match.
+ */
+const routeSchema = z.union([
+  z.string(),
+  z
+    .object({
+      /** The pattern, e.g. `api.example.com/*`. */
+      pattern: z.string(),
+      /** The zone the pattern belongs to, by name (`example.com`). */
+      zoneName: routeZoneSchema.optional(),
+      /** The same zone by id, in place of `zoneName`. */
+      zoneId: routeZoneSchema.optional(),
+    })
+    .passthrough(),
+])
+
+type RouteEntry = z.infer<typeof routeSchema>
+
+/** What is wrong with a zone name, or undefined: a bare domain, not a pattern or a URL. */
+function zoneNameProblem(value: string): string | undefined {
+  return /^[^\s/*:]+\.[^\s/*:]+$/.test(value)
+    ? undefined
+    : `\`zoneName\` is the zone's name alone, e.g. \`example.com\`, and "${value}" is not one`
+}
+
+/** What is wrong with a zone id, or undefined: Cloudflare's ids are 32 hex characters. */
+function zoneIdProblem(value: string): string | undefined {
+  return /^[0-9a-f]{32}$/i.test(value)
+    ? undefined
+    : `\`zoneId\` is the zone's 32-character id and "${value}" is not one; to give the zone by name, use \`zoneName\``
+}
+
+/** Every refusal of a `routes` entry that can be read without an import. */
+function refineRoutes(routes: RouteEntry[], ctx: z.RefinementCtx): void {
+  routes.forEach((route, index) => {
+    if (typeof route === 'string') return
+    const refuse = (message: string, key?: string) =>
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: key ? [index, key] : [index],
+        message: `routes entry "${route.pattern}": ${message}`,
+      })
+    if (route.pattern === '') refuse('`pattern` is empty', 'pattern')
+    for (const key of Object.keys(route)) {
+      if (key === 'pattern' || key === 'zoneName' || key === 'zoneId') continue
+      if (key === 'zone_name' || key === 'zone_id') {
+        const ours = key === 'zone_name' ? 'zoneName' : 'zoneId'
+        refuse(`\`${key}\` is wrangler's spelling; write \`${ours}\` here`, key)
+      } else if (key === 'custom_domain') {
+        refuse(
+          '`custom_domain` is not taken here: a custom domain has wrangler make a DNS record of its own, ' +
+            'which a `cloudflare-zone` instance reads as drift. Use a route and a record in that instance',
+          key,
+        )
+      } else {
+        refuse(
+          `unknown key \`${key}\`: a route is a pattern, \`{ pattern, zoneName }\` or \`{ pattern, zoneId }\``,
+          key,
+        )
+      }
+    }
+    if (route.zoneName !== undefined && route.zoneId !== undefined) {
+      refuse('give `zoneName` or `zoneId`, not both: wrangler takes one or the other')
+    } else if (route.zoneName === undefined && route.zoneId === undefined) {
+      refuse(
+        'an entry written as an object names its zone with `zoneName` or `zoneId`; ' +
+          'a route with no zone to name is the pattern as a plain string',
+      )
+    }
+    if (typeof route.zoneName === 'string') {
+      const problem = zoneNameProblem(route.zoneName)
+      if (problem) refuse(problem, 'zoneName')
+    }
+    if (typeof route.zoneId === 'string') {
+      const problem = zoneIdProblem(route.zoneId)
+      if (problem) refuse(problem, 'zoneId')
+    }
+  })
+}
+
+/** A route as wrangler's config spells it. */
+export type WranglerRoute =
+  | string
+  | { pattern: string; zone_name: string }
+  | { pattern: string; zone_id: string }
+
+/**
+ * Resolve a `routes` entry to wrangler's shape, reading a `{ from, output }`
+ * zone through the imports edge. A value read that way is held to the same
+ * rule as a literal one, here, because the schema never saw it.
+ */
+function resolveRoute(entry: RouteEntry, ctx: ApplyContext): WranglerRoute {
+  if (typeof entry === 'string') return entry
+  const { pattern } = entry
+  const read = (key: 'zoneName' | 'zoneId', problemOf: (value: string) => string | undefined) => {
+    const given = entry[key]!
+    if (typeof given === 'string') return given
+    const value = ctx.output(given, `routes entry "${pattern}" ${key}`)
+    const problem = problemOf(value)
+    if (problem) {
+      throw new Error(
+        `routes entry "${pattern}": ${problem} (read from the "${given.output}" output of "${given.from}")`,
+      )
+    }
+    return value
+  }
+  return entry.zoneId !== undefined
+    ? { pattern, zone_id: read('zoneId', zoneIdProblem) }
+    : { pattern, zone_name: read('zoneName', zoneNameProblem) }
+}
+
+const routePattern = (route: WranglerRoute): string =>
+  typeof route === 'string' ? route : route.pattern
+
+const zonedRoute = (route: WranglerRoute): boolean => typeof route !== 'string'
+
+/** A route for the deploy line: the pattern, and the zone it names. */
+function describeRoute(route: WranglerRoute): string {
+  if (typeof route === 'string') return route
+  return `${route.pattern} (zone ${'zone_id' in route ? route.zone_id : route.zone_name})`
+}
+
+/**
+ * Make `routes` the route list of the block the deploy will use, in a parsed
+ * wrangler config: what `--route` does from the command line, for routes a
+ * flag cannot carry.
+ *
+ * `--route` REPLACES whatever routes the config declares, so this does too:
+ * the block's `routes` becomes this list, and its `route` goes, because
+ * wrangler refuses a block that holds both.
+ *
+ * `routes` is an inheritable key, so the block is `env.<wranglerEnv>` when the
+ * file has one (its list outranks the top level's) and the top level
+ * otherwise. An environment the file does not declare is not made up here:
+ * wrangler deploys the top-level block for it, and a block created for the
+ * routes alone would drop every binding it does not restate.
+ */
+export function patchRoutes(
+  config: Record<string, unknown>,
+  routes: WranglerRoute[],
+  wranglerEnv?: string,
+): void {
+  const envBlock = wranglerEnv
+    ? (config.env as Record<string, Record<string, unknown>> | undefined)?.[wranglerEnv]
+    : undefined
+  const block = envBlock ?? config
+  delete block.route
+  block.routes = routes
+}
+
+/**
  * A worker secret/var entry: a plain name (resolved from this environment's
  * secrets.yaml), a `{ name, value }` literal (vars that are per-instance
  * config rather than secrets, e.g. DEFAULT_FROM, so a generic wrangler.jsonc
@@ -891,8 +1067,29 @@ export const cloudflareModule = defineModule({
      * has wrangler create its own managed DNS record, which the zone module
      * would then read as undeclared drift, and the two would argue on every
      * apply.
+     *
+     * A ROUTE MAY NAME ITS ZONE: `{ pattern, zoneName: 'example.com' }`, or
+     * `{ pattern, zoneId }` with the zone's id; either value may be a
+     * `{ from, output }` reference into an imported `cloudflare-zone` instance
+     * (`zoneName`, `zoneId`). These are wrangler's zone name route and zone id
+     * route. Given a pattern alone, wrangler finds the zone from the pattern's
+     * host, and that is not always enough: one consumer, on a zone that also
+     * carries custom hostnames for other domains (Cloudflare for SaaS), had
+     * its route refused (code 10082) until the route said which zone it was
+     * in. Its one way out was declaring the route in wrangler.jsonc, which is
+     * the mistake the paragraph above is about.
+     *
+     * `--route` carries a pattern and nothing else, so when any entry names a
+     * zone the WHOLE list is written into a generated copy of the package's
+     * wrangler config (the copy `bindings` are patched into) and no `--route`
+     * is passed. That needs a wrangler.jsonc/wrangler.json, and it means what
+     * `--route` means: the list replaces any `routes`/`route` the deployed
+     * block of the file declares. A list of plain patterns is passed as
+     * `--route`, as before. wrangler's own `--zone`/`--zone-id` flags are not
+     * used: they are experimental, absent from older wranglers, and cannot mix
+     * zoned and plain routes.
      */
-    routes: z.array(z.string()).default([]),
+    routes: z.array(routeSchema).superRefine(refineRoutes).default([]),
     /**
      * After the deploy, remove every custom domain attached to THIS Worker that
      * its wrangler config no longer declares (`routes` entries with
@@ -985,24 +1182,30 @@ export const cloudflareModule = defineModule({
       ...config.r2Bindings.map((entry) => resolveR2Binding(entry, ctx)),
       ...config.bindings.map((entry) => resolveBinding(entry, ctx)),
     ]
+    //    Routes, with any zone an entry reads from an import. One entry that
+    //    names its zone sends the whole list through the generated config
+    //    below, because `--route` has no way to say which zone a pattern is in.
+    const resolvedRoutes = config.routes.map((entry) => resolveRoute(entry, ctx))
+    const routesInConfig = resolvedRoutes.some(zonedRoute)
 
-    // 2b. bindings: wrangler has no CLI flag for binding identifiers, so patch
-    //     a generated copy of the package's wrangler config and deploy with
-    //     --config. Written next to the original so relative paths (main,
-    //     assets dir) still resolve; comments don't survive the round-trip,
-    //     but the file is throwaway (deleted after deploy).
+    // 2b. bindings and zoned routes: wrangler has no CLI flag for a binding
+    //     identifier or for a route's zone, so patch a generated copy of the
+    //     package's wrangler config and deploy with --config. Written next to
+    //     the original so relative paths (main, assets dir) still resolve;
+    //     comments don't survive the round-trip, but the file is throwaway
+    //     (deleted after deploy).
     let generatedConfig: string | undefined
     //     The declared custom domains are read from the same parse, before the
     //     bindings are patched in and before anything deploys, so a config that
     //     cannot be read stops the apply while nothing has changed.
     let declaredDomains: string[] | undefined
-    if (resolvedBindings.length > 0 || config.pruneCustomDomains) {
+    if (resolvedBindings.length > 0 || routesInConfig || config.pruneCustomDomains) {
       const configPath = ['wrangler.jsonc', 'wrangler.json']
         .map((f) => path.join(workdir, f))
         .find((f) => fs.existsSync(f))
       if (!configPath) {
         throw new Error(
-          `bindings and pruneCustomDomains require a wrangler.jsonc/wrangler.json in ${config.workdir} (wrangler.toml is not supported)`,
+          `bindings, a \`routes\` entry that names its zone and pruneCustomDomains require a wrangler.jsonc/wrangler.json in ${config.workdir} (wrangler.toml is not supported)`,
         )
       }
       const parsed = JSON.parse(
@@ -1011,8 +1214,9 @@ export const cloudflareModule = defineModule({
       if (config.pruneCustomDomains) {
         declaredDomains = declaredCustomDomains(parsed, config.wranglerEnv)
       }
-      if (resolvedBindings.length > 0) {
+      if (resolvedBindings.length > 0 || routesInConfig) {
         patchBindings(parsed, resolvedBindings, config.wranglerEnv)
+        if (routesInConfig) patchRoutes(parsed, resolvedRoutes, config.wranglerEnv)
         generatedConfig = path.join(workdir, 'wrangler.zbc-generated.json')
         fs.writeFileSync(generatedConfig, JSON.stringify(parsed, null, 2))
       }
@@ -1027,7 +1231,9 @@ export const cloudflareModule = defineModule({
     if (config.wranglerEnv) deployArgs.push('--env', config.wranglerEnv)
     if (config.workerName) deployArgs.push('--name', config.workerName)
     if (config.immediateContainerRollout) deployArgs.push('--containers-rollout', 'immediate')
-    for (const route of config.routes) deployArgs.push('--route', route)
+    if (!routesInConfig) {
+      for (const route of resolvedRoutes.map(routePattern)) deployArgs.push('--route', route)
+    }
     for (const { name, value } of resolvedVars) deployArgs.push('--var', `${name}:${value}`)
     //    Secrets go with the deploy when wrangler can take them (zbc#23): a
     //    `secret put` after it made a new version the containers the deploy
@@ -1035,7 +1241,7 @@ export const cloudflareModule = defineModule({
     //    them only on the next one.
     const secretsWithDeploy = resolvedSecrets.length > 0 && deployTakesSecretsFile(workdir, env)
     console.log(
-      `  Deploying via wrangler (in ${config.workdir})${config.wranglerEnv ? ` [env: ${config.wranglerEnv}]` : ''}${config.workerName ? ` [name: ${config.workerName}]` : ''}${config.immediateContainerRollout ? ' [immediate container rollout]' : ''}${config.routes.length ? ` [routes: ${config.routes.join(', ')}]` : ''}${resolvedVars.length ? ` [vars: ${resolvedVars.map((v) => v.name).join(', ')}]` : ''}${secretsWithDeploy ? ` [secrets: ${resolvedSecrets.map((v) => v.name).join(', ')}]` : ''}${resolvedBindings.length ? ` [bindings: ${resolvedBindings.map((b) => `${b.type}.${b.binding}.${b.field}→${b.value}`).join(', ')}]` : ''}`,
+      `  Deploying via wrangler (in ${config.workdir})${config.wranglerEnv ? ` [env: ${config.wranglerEnv}]` : ''}${config.workerName ? ` [name: ${config.workerName}]` : ''}${config.immediateContainerRollout ? ' [immediate container rollout]' : ''}${resolvedRoutes.length ? ` [routes: ${resolvedRoutes.map(describeRoute).join(', ')}]` : ''}${resolvedVars.length ? ` [vars: ${resolvedVars.map((v) => v.name).join(', ')}]` : ''}${secretsWithDeploy ? ` [secrets: ${resolvedSecrets.map((v) => v.name).join(', ')}]` : ''}${resolvedBindings.length ? ` [bindings: ${resolvedBindings.map((b) => `${b.type}.${b.binding}.${b.field}→${b.value}`).join(', ')}]` : ''}`,
     )
     //    The file is JSON in a directory of its own, readable by this user
     //    alone. It cannot go over stdin (`--secrets-file /dev/stdin`): wrangler
@@ -1088,7 +1294,7 @@ export const cloudflareModule = defineModule({
     // keeps `deployUrl` meaning "where this worker answers" rather than going
     // empty the moment an app gets a real hostname.
     const urlMatch = out.match(/https:\/\/[^\s"',]+\.workers\.dev[^\s"',]*/)
-    const deployUrl = urlMatch?.[0] ?? routeUrl(config.routes)
+    const deployUrl = urlMatch?.[0] ?? routeUrl(resolvedRoutes.map(routePattern))
     console.log(`  Deployed: ${deployUrl || '(URL not parsed; see wrangler output)'}`)
 
     // 4. Only for a wrangler without `deploy --secrets-file`: push Worker

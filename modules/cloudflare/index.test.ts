@@ -3,7 +3,13 @@ import { execSync } from 'node:child_process'
 import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
-import { cloudflareModule, declaredCustomDomains, routeUrl, undeclaredCustomDomains } from './index'
+import {
+  cloudflareModule,
+  declaredCustomDomains,
+  patchRoutes,
+  routeUrl,
+  undeclaredCustomDomains,
+} from './index'
 
 /**
  * End-to-end resolver tests for the cloudflare module.
@@ -35,6 +41,9 @@ import { cloudflareModule, declaredCustomDomains, routeUrl, undeclaredCustomDoma
  *     does, unless `$STUB_NO_SECRETS_FILE` is set (a wrangler too old for it).
  *   - `deploy --secrets-file <path>` → the file's contents are logged, since
  *     the module deletes it the moment the deploy returns.
+ *
+ * `$STUB_NO_URL` leaves the workers.dev line out, as wrangler does for a Worker
+ * that has routes.
  *
  * `$STUB_DEPLOY_FAIL` makes a deploy exit 1 after reading its secrets file;
  * `$STUB_DEPLOY_SLEEP` makes it mark `<log>.started` and wait, so a signal can
@@ -116,7 +125,7 @@ if [ "$1" = "deploy" ]; then
   fi
   printf 'Total Upload: 1 KiB / gzip: 1 KiB\\n'
   printf 'Deployed %s triggers (1.23 sec)\\n' "$script"
-  printf 'https://%s.workers.dev\\n' "$script"
+  [ -n "$STUB_NO_URL" ] || printf 'https://%s.workers.dev\\n' "$script"
 fi
 
 if [ "$1" = "secret" ] && [ "$2" = "put" ] && [ -z "$STUB_SECRET_SILENT" ]; then
@@ -525,6 +534,266 @@ describe('routeUrl', () => {
 
   test('no routes means no url, not a fabricated one', () => {
     expect(routeUrl([])).toBe('')
+  })
+})
+
+/**
+ * A route that names its zone.
+ *
+ * `--route` carries a pattern and nothing else, and wrangler then finds the
+ * zone by walking the pattern's host. That lookup was not enough for one
+ * project, whose zone also carries custom hostnames for other people's
+ * domains: its route was refused until it said which zone it belonged to, so
+ * it declared the route in the package's wrangler config, the one place this
+ * module says a route must not live. These pin the other way: the route stays
+ * in the instance and reaches wrangler in the file it deploys.
+ */
+describe('cloudflare apply: a route may name its zone', () => {
+  const PLAIN_CONFIG = `{
+  // The package's own config declares no route: routes are the instance's.
+  "name": "my-worker",
+}`
+  const ZONE_ID = '0123456789abcdef0123456789abcdef'
+  const routeFlags = (calls: WranglerCall[]) =>
+    (deployCall(calls)?.argv ?? []).filter((_, i, argv) => argv[i - 1] === '--route')
+  /** Parse the config the way the engine does, returning the refusal's text. */
+  const refusal = (routes: unknown): string => {
+    const parsed = cloudflareModule.configSchema.safeParse({
+      workdir: '.',
+      accountId: 'acct-1',
+      routes,
+    })
+    return parsed.success ? '' : parsed.error.issues.map((i) => i.message).join('\n')
+  }
+
+  test('a plain pattern is still a --route flag, with no generated config', async () => {
+    const { error, calls, configs } = await runApply({
+      wranglerConfig: PLAIN_CONFIG,
+      config: { routes: ['api.example.com/*'] },
+    })
+    expect(error).toBeUndefined()
+    expect(routeFlags(calls)).toEqual(['api.example.com/*'])
+    expect(configs).toHaveLength(0)
+  })
+
+  test('{ pattern, zoneName } reaches wrangler as zone_name, in the config it deploys', async () => {
+    const { error, calls, configs } = await runApply({
+      wranglerConfig: PLAIN_CONFIG,
+      config: { routes: [{ pattern: 'api.example.com/*', zoneName: 'example.com' }] },
+    })
+    expect(error).toBeUndefined()
+    expect(configs).toHaveLength(1)
+    expect(configs[0].routes).toEqual([{ pattern: 'api.example.com/*', zone_name: 'example.com' }])
+    // Everything else about the package's config survives the round-trip.
+    expect(configs[0].name).toBe('my-worker')
+    // --route has no way to carry a zone, so none is passed: a flag beside the
+    // file would replace the file's routes and drop the zone again.
+    expect(routeFlags(calls)).toEqual([])
+    // The deploy read the generated copy, and it is gone afterwards.
+    const deploy = deployCall(calls)!
+    const cfgPath = deploy.argv[deploy.argv.indexOf('--config') + 1]
+    expect(cfgPath).toBeDefined()
+    expect(fs.existsSync(cfgPath)).toBe(false)
+  })
+
+  test('{ pattern, zoneId } reaches wrangler as zone_id', async () => {
+    const { error, configs } = await runApply({
+      wranglerConfig: PLAIN_CONFIG,
+      config: { routes: [{ pattern: 'api.example.com/*', zoneId: ZONE_ID }] },
+    })
+    expect(error).toBeUndefined()
+    expect(configs[0].routes).toEqual([{ pattern: 'api.example.com/*', zone_id: ZONE_ID }])
+  })
+
+  test('the zone can come from an imported instance, by id or by name', async () => {
+    const { error, configs } = await runApply({
+      wranglerConfig: PLAIN_CONFIG,
+      config: {
+        routes: [
+          { pattern: 'api.example.com/*', zoneId: { from: 'zone', output: 'zoneId' } },
+          { pattern: 'www.example.com/*', zoneName: { from: 'zone', output: 'zoneName' } },
+        ],
+      },
+      imports: { zone: { zoneId: ZONE_ID, zoneName: 'example.com' } },
+    })
+    expect(error).toBeUndefined()
+    expect(configs[0].routes).toEqual([
+      { pattern: 'api.example.com/*', zone_id: ZONE_ID },
+      { pattern: 'www.example.com/*', zone_name: 'example.com' },
+    ])
+  })
+
+  test('a zone reference to an instance not in imports fails before wrangler runs', async () => {
+    const { error, calls } = await runApply({
+      wranglerConfig: PLAIN_CONFIG,
+      config: {
+        routes: [{ pattern: 'api.example.com/*', zoneId: { from: 'ghost', output: 'zoneId' } }],
+      },
+    })
+    expect(error).toBeDefined()
+    expect(error!.message).toContain('ghost')
+    expect(error!.message).toContain('api.example.com/*')
+    expect(calls).toHaveLength(0)
+  })
+
+  test('an imported value that is not a zone id fails before wrangler runs', async () => {
+    const { error, calls } = await runApply({
+      wranglerConfig: PLAIN_CONFIG,
+      config: {
+        routes: [{ pattern: 'api.example.com/*', zoneId: { from: 'zone', output: 'zoneName' } }],
+      },
+      imports: { zone: { zoneName: 'example.com' } },
+    })
+    expect(error).toBeDefined()
+    expect(error!.message).toContain('api.example.com/*')
+    expect(error!.message).toContain('zoneName')
+    expect(calls).toHaveLength(0)
+  })
+
+  test('one zoned route moves every route into the file, in the order declared', async () => {
+    const { error, calls, configs } = await runApply({
+      wranglerConfig: PLAIN_CONFIG,
+      config: {
+        routes: [
+          'plain.example.org/*',
+          { pattern: 'api.example.com/*', zoneName: 'example.com' },
+          'other.example.org/*',
+        ],
+      },
+    })
+    expect(error).toBeUndefined()
+    expect(configs[0].routes).toEqual([
+      'plain.example.org/*',
+      { pattern: 'api.example.com/*', zone_name: 'example.com' },
+      'other.example.org/*',
+    ])
+    expect(routeFlags(calls)).toEqual([])
+  })
+
+  test("the instance's routes replace the file's own, as --route does", async () => {
+    const { error, configs } = await runApply({
+      wranglerConfig: `{
+  "name": "my-worker",
+  "route": "left-behind.example.com/*",
+}`,
+      config: { routes: [{ pattern: 'api.example.com/*', zoneName: 'example.com' }] },
+    })
+    expect(error).toBeUndefined()
+    expect(configs[0].routes).toEqual([{ pattern: 'api.example.com/*', zone_name: 'example.com' }])
+    // wrangler refuses a block holding both `route` and `routes`.
+    expect('route' in configs[0]).toBe(false)
+  })
+
+  test('with wranglerEnv, the routes go on that env block and leave the top level alone', async () => {
+    const { error, configs } = await runApply({
+      wranglerConfig: `{
+  "name": "my-worker",
+  "routes": ["staging.example.com/*"],
+  "env": { "production": { "route": "old.example.com/*" } },
+}`,
+      config: {
+        wranglerEnv: 'production',
+        routes: [{ pattern: 'api.example.com/*', zoneName: 'example.com' }],
+      },
+    })
+    expect(error).toBeUndefined()
+    const env = configs[0].env as { production: Record<string, unknown> }
+    expect(env.production.routes).toEqual([
+      { pattern: 'api.example.com/*', zone_name: 'example.com' },
+    ])
+    expect('route' in env.production).toBe(false)
+    expect(configs[0].routes).toEqual(['staging.example.com/*'])
+  })
+
+  test('with wranglerEnv and no such block, the top level is what wrangler deploys', () => {
+    // wrangler reads the top-level block for an environment the file does not
+    // declare, so a block made up here would change what else it deploys.
+    const config: Record<string, unknown> = { name: 'my-worker' }
+    patchRoutes(config, [{ pattern: 'api.example.com/*', zone_name: 'example.com' }], 'preview')
+    expect(config.routes).toEqual([{ pattern: 'api.example.com/*', zone_name: 'example.com' }])
+    expect(config.env).toBeUndefined()
+  })
+
+  test('zoned routes and bindings share the one generated config', async () => {
+    const { error, configs } = await runApply({
+      wranglerConfig: `{
+  "name": "my-worker",
+  "d1_databases": [{ "binding": "DB", "database_id": "PLACEHOLDER" }],
+}`,
+      config: {
+        routes: [{ pattern: 'api.example.com/*', zoneName: 'example.com' }],
+        bindings: [{ type: 'd1_databases', binding: 'DB', field: 'database_id', value: 'db-1' }],
+      },
+    })
+    expect(error).toBeUndefined()
+    expect(configs).toHaveLength(1)
+    expect(configs[0].routes).toEqual([{ pattern: 'api.example.com/*', zone_name: 'example.com' }])
+    expect((configs[0].d1_databases as Array<Record<string, string>>)[0].database_id).toBe('db-1')
+  })
+
+  test('a zoned route with no wrangler.jsonc to carry it fails before wrangler runs', async () => {
+    const { error, calls } = await runApply({
+      config: { routes: [{ pattern: 'api.example.com/*', zoneName: 'example.com' }] },
+    })
+    expect(error).toBeDefined()
+    expect(error!.message).toContain('wrangler.jsonc')
+    expect(error!.message).toContain('routes')
+    expect(calls).toHaveLength(0)
+  })
+
+  test('deployUrl still answers from the pattern of a zoned route', async () => {
+    const { result } = await runApply({
+      wranglerConfig: PLAIN_CONFIG,
+      config: { routes: [{ pattern: 'api.example.com/*', zoneName: 'example.com' }] },
+      stubEnv: { STUB_NO_URL: '1' },
+    })
+    expect(result?.deployUrl).toBe('https://api.example.com')
+  })
+
+  describe('what the schema refuses', () => {
+    test('nothing, for the shapes above', () => {
+      expect(
+        refusal([
+          'api.example.com/*',
+          { pattern: 'api.example.com/*', zoneName: 'example.com' },
+          { pattern: 'api.example.com/*', zoneId: ZONE_ID },
+          { pattern: 'api.example.com/*', zoneId: { from: 'zone', output: 'zoneId' } },
+        ]),
+      ).toBe('')
+    })
+
+    test('a route naming its zone twice: wrangler takes one or the other', () => {
+      expect(
+        refusal([{ pattern: 'api.example.com/*', zoneName: 'example.com', zoneId: ZONE_ID }]),
+      ).toContain('not both')
+    })
+
+    test('an object with no zone: that is what the plain string is for', () => {
+      expect(refusal([{ pattern: 'api.example.com/*' }])).toContain('plain string')
+    })
+
+    test("wrangler's own spelling, naming the key to write instead", () => {
+      const message = refusal([{ pattern: 'api.example.com/*', zone_name: 'example.com' }])
+      expect(message).toContain('zone_name')
+      expect(message).toContain('zoneName')
+    })
+
+    test('a custom domain, which this key deliberately is not', () => {
+      expect(refusal([{ pattern: 'api.example.com', custom_domain: true }])).toContain(
+        'custom_domain',
+      )
+    })
+
+    test('a pattern where the zone name goes, and a name where the id goes', () => {
+      expect(refusal([{ pattern: 'api.example.com/*', zoneName: 'example.com/*' }])).toContain(
+        'zoneName',
+      )
+      expect(refusal([{ pattern: 'api.example.com/*', zoneId: 'example.com' }])).toContain('zoneId')
+    })
+
+    test('an empty pattern', () => {
+      expect(refusal([{ pattern: '', zoneName: 'example.com' }])).toContain('pattern')
+    })
   })
 })
 
