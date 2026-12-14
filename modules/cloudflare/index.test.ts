@@ -1039,7 +1039,7 @@ describe('cloudflare apply: a route may name its zone', () => {
       expect(calls).toHaveLength(0)
     })
 
-    test('a build made without CLOUDFLARE_ENV is production, and a preview apply of it is refused', async () => {
+    test('a build made without CLOUDFLARE_ENV holds no environment, and a preview apply of it is refused', async () => {
       // No targetEnvironment: wrangler would take this config's name and routes
       // whatever --env says, deploying over the production worker.
       for (const routes of [
@@ -1052,7 +1052,7 @@ describe('cloudflare apply: a route may name its zone', () => {
           config: { wranglerEnv: 'preview', routes },
         })
         expect(error!.message).toContain('preview')
-        expect(error!.message).toContain('production')
+        expect(error!.message).toContain('no CLOUDFLARE_ENV')
         expect(calls).toHaveLength(0)
       }
     })
@@ -1067,18 +1067,27 @@ describe('cloudflare apply: a route may name its zone', () => {
       expect(calls).toHaveLength(0)
     })
 
-    test('a build made without CLOUDFLARE_ENV serves an instance that names none, or production', async () => {
-      for (const wranglerEnv of [undefined, 'production']) {
-        const { error } = await runApply({
-          wranglerConfig: SOURCE_CONFIG,
-          prepare: built(),
-          config: {
-            wranglerEnv,
-            routes: [{ pattern: 'api.example.com/*', zoneName: 'example.com' }],
-          },
-        })
-        expect(error).toBeUndefined()
-      }
+    test('a build made without CLOUDFLARE_ENV serves an instance that names none', async () => {
+      const { error } = await runApply({
+        wranglerConfig: SOURCE_CONFIG,
+        prepare: built(),
+        config: { routes: [{ pattern: 'api.example.com/*', zoneName: 'example.com' }] },
+      })
+      expect(error).toBeUndefined()
+    })
+
+    test('a build made without CLOUDFLARE_ENV does not serve wranglerEnv production: it holds the top-level config', async () => {
+      const { error, calls } = await runApply({
+        wranglerConfig: SOURCE_CONFIG,
+        prepare: built(),
+        config: {
+          wranglerEnv: 'production',
+          routes: [{ pattern: 'api.example.com/*', zoneName: 'example.com' }],
+        },
+      })
+      expect(error!.message).toContain('"production"')
+      expect(error!.message).toContain('CLOUDFLARE_ENV=production')
+      expect(calls).toHaveLength(0)
     })
 
     test('an assets-only build: the copy is not written into the assets directory', async () => {

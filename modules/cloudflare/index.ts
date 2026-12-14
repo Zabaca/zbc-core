@@ -834,8 +834,9 @@ function patchBindings(
  * `wrangler deploy` follows the pointer, a deploy given `--config` does not.
  *
  * The built config holds one environment, chosen at build time (none chosen
- * is production). An instance asking for a different one is refused, rather
- * than deploying one environment's build as another's.
+ * is the top-level config, which only an instance with no `wranglerEnv`
+ * matches). An instance asking for a different one is refused, rather than
+ * deploying one environment's build as another's.
  */
 function builtConfigOf(workdir: string, wranglerEnv?: string): string | undefined {
   const pointer = path.join(workdir, '.wrangler', 'deploy', 'config.json')
@@ -858,16 +859,17 @@ function builtConfigOf(workdir: string, wranglerEnv?: string): string | undefine
     )
   }
   //    A build records its environment as `targetEnvironment` only when one
-  //    was selected (CLOUDFLARE_ENV), so a build made without one has none and
-  //    is the production build. It must match: wrangler takes the name and
-  //    routes of the built config whatever `--env` says, so a preview apply
-  //    of a production build would deploy over the production worker.
+  //    was selected (CLOUDFLARE_ENV). One made without has the top-level
+  //    config: it is the build for an instance that names no `wranglerEnv`,
+  //    and for no named environment, `production` included, whose block it
+  //    does not hold. It must match: wrangler takes the name and routes of the
+  //    built config whatever `--env` says, so a preview apply of a production
+  //    build would deploy over the production worker.
   const targeted = readJsonc<{ targetEnvironment?: unknown }>(built).targetEnvironment
-  const builtFor = typeof targeted === 'string' && targeted !== '' ? targeted : 'production'
-  const wanted = wranglerEnv || 'production'
-  if (builtFor !== wanted) {
+  const builtFor = typeof targeted === 'string' && targeted !== '' ? targeted : undefined
+  if (builtFor !== (wranglerEnv || undefined)) {
     throw new Error(
-      `wranglerEnv is ${wranglerEnv ? `"${wranglerEnv}"` : 'unset (production)'} but the package was built for ${targeted ? `"${targeted}"` : 'production (no CLOUDFLARE_ENV)'} (${built}): build it with ${wranglerEnv ? `CLOUDFLARE_ENV=${wranglerEnv}` : 'no CLOUDFLARE_ENV'} to match`,
+      `wranglerEnv is ${wranglerEnv ? `"${wranglerEnv}"` : 'unset'} but the package was built for ${builtFor ? `"${builtFor}"` : 'no environment (no CLOUDFLARE_ENV)'} (${built}): build it with ${wranglerEnv ? `CLOUDFLARE_ENV=${wranglerEnv}` : 'no CLOUDFLARE_ENV'} to match`,
     )
   }
   return built
@@ -1217,7 +1219,8 @@ export const cloudflareModule = defineModule({
      * sits inside that), so the deploy keeps what the build produced (its
      * entry, assets and bindings); `wranglerEnv` then has to match the
      * environment the package was built for (a build made without
-     * `CLOUDFLARE_ENV` is production's), and is not passed to wrangler with
+     * `CLOUDFLARE_ENV` holds the top-level config and serves only an instance
+     * that names no `wranglerEnv`), and is not passed to wrangler with
      * the copy. `zoneName` is the registered domain (`example.com`); a name
      * that looks like a subdomain prints a warning, not a refusal. A list of
      * plain patterns is passed as
