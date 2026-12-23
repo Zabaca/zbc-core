@@ -140,7 +140,11 @@ function installAccount(a: Account): void {
       a.databases.push(db)
       return ok(db)
     }
-    if (/^\/d1\/database\/[^/]+\/query$/.test(p)) return ok([{ success: true }])
+    if (/^\/d1\/database\/[^/]+\/query$/.test(p)) {
+      // The ledger the module reads back after the stub wrangler "applied" the history.
+      const ledger = String(body?.sql).includes('d1_migrations')
+      return ok([{ success: true, results: ledger ? [{ name: '0001_forms.sql' }] : [] }])
+    }
     throw new Error(`the stub account has no route for ${method} ${url.pathname}`)
   }) as typeof fetch
 }
@@ -503,7 +507,11 @@ describe('an install kit’s shapes are accepted by zbc’s modules', () => {
     await once()
     const before = a.calls.length
     await once()
-    const writes = a.calls.slice(before).filter((c) => c.method === 'POST' || c.method === 'DELETE')
+    // The query endpoint is a POST whatever it asks; reading the ledger back writes nothing.
+    const writes = a.calls
+      .slice(before)
+      .filter((c) => c.method === 'POST' || c.method === 'DELETE')
+      .filter((c) => !String(c.body?.sql).startsWith('SELECT '))
     expect(writes).toEqual([])
   })
 

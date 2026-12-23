@@ -1,5 +1,9 @@
+import { createHash } from 'node:crypto'
+import * as fs from 'node:fs'
+import * as path from 'node:path'
 import { z } from 'zod'
 import { defineModule } from '../../src/define-module'
+import { guardMerged, type MainFolder, requireMergedSchema } from '../../src/merged'
 
 /**
  * Retry `probe` until it stops throwing.
@@ -76,7 +80,7 @@ interface LibsqlClientModule {
 }
 
 interface LibsqlClient {
-  execute(sql: string): Promise<unknown>
+  execute(sql: string): Promise<{ rows: Array<Record<string, unknown>> }>
   close(): void
 }
 
@@ -87,6 +91,164 @@ interface DrizzleLibsqlModule {
 
 interface DrizzleMigratorModule {
   migrate(db: unknown, config: { migrationsFolder: string }): Promise<void>
+}
+
+/** What `meta/_journal.json` says of one migration; drizzle runs these and nothing else. */
+interface JournalEntry {
+  tag: string
+  when: number
+  breakpoints?: boolean
+}
+
+const JOURNAL = 'meta/_journal.json'
+
+/** The entry that runs a `.sql` file of the folder. */
+const entryOf = (entries: JournalEntry[], file: string) =>
+  entries.find((e) => `${e.tag}.sql` === file)
+
+function journalEntries(text: string): JournalEntry[] {
+  return (JSON.parse(text) as { entries: JournalEntry[] }).entries
+}
+
+function readJournal(folder: string): JournalEntry[] {
+  const file = path.join(folder, JOURNAL)
+  if (!fs.existsSync(file)) throw new Error(`${folder} has no ${JOURNAL}`)
+  return journalEntries(fs.readFileSync(file, 'utf8'))
+}
+
+/** What of an entry decides whether and how its file runs. */
+const runsAs = (entry: JournalEntry) => JSON.stringify([entry.tag, entry.when, entry.breakpoints])
+
+/** What drizzle records of a file it ran, beside the entry's `when`. */
+const sqlHash = (sql: string) => createHash('sha256').update(sql).digest('hex')
+
+interface LedgerRow {
+  hash: string
+  at: number
+}
+
+/**
+ * Which row of drizzle's ledger records which journal entry. A row is the
+ * entry's own when its `hash` (the file) and `created_at` (the entry's `when`)
+ * both are. One that has only the hash was re-dated after it ran, and one that
+ * has only the date had its file edited: both ran. Matched in that order, so a
+ * row goes to the entry that has most of it.
+ */
+function compareLedger(entries: Array<JournalEntry & { hash: string }>, rows: LedgerRow[]) {
+  const unmatched = [...rows]
+  const ranAs = new Map<JournalEntry, LedgerRow>()
+  const same: Array<(e: JournalEntry & { hash: string }, r: LedgerRow) => boolean> = [
+    (e, r) => r.hash === e.hash && r.at === e.when,
+    (e, r) => r.hash === e.hash,
+    (e, r) => r.at === e.when,
+  ]
+  for (const matches of same) {
+    for (const entry of entries) {
+      if (ranAs.has(entry)) continue
+      const at = unmatched.findIndex((row) => matches(entry, row))
+      if (at >= 0) ranAs.set(entry, unmatched.splice(at, 1)[0]!)
+    }
+  }
+  return {
+    pending: entries.filter((entry) => !ranAs.has(entry)),
+    redated: entries.flatMap((entry) => {
+      const row = ranAs.get(entry)
+      return row && row.at !== entry.when ? [{ entry, row }] : []
+    }),
+    orphans: unmatched,
+  }
+}
+
+/**
+ * Read `__drizzle_migrations` back and throw unless every journal entry has a
+ * row. drizzle runs only entries dated later than the last one it recorded, so
+ * one dated earlier is skipped and `migrate()` still succeeds.
+ */
+async function proveApplied(
+  client: LibsqlClient,
+  folder: string,
+  opts: { label: string; dir: string; main: MainFolder | undefined },
+): Promise<void> {
+  const entries = readJournal(folder).map((entry) => ({
+    ...entry,
+    hash: sqlHash(fs.readFileSync(path.join(folder, `${entry.tag}.sql`), 'utf8')),
+  }))
+  let rows: LedgerRow[]
+  try {
+    const read = await client.execute('SELECT hash, created_at FROM __drizzle_migrations')
+    rows = read.rows.map((row) => ({ hash: String(row.hash), at: Number(row.created_at) }))
+  } catch (err) {
+    throw new Error(
+      `${opts.label}: drizzle reported success, and the ledger (__drizzle_migrations) could not be ` +
+        `read back, so nothing shows the migrations ran: ${(err as Error).message}`,
+      { cause: err },
+    )
+  }
+  const { pending, redated, orphans } = compareLedger(entries, rows)
+
+  const unlisted = fs
+    .readdirSync(folder)
+    .filter((name) => name.endsWith('.sql') && !entries.some((e) => `${e.tag}.sql` === name))
+  if (unlisted.length > 0) {
+    console.warn(
+      `  ⚠ ${opts.label}: ${unlisted.join(', ')} in ${opts.dir} has no entry in ${JOURNAL}, so ` +
+        'drizzle does not run it.',
+    )
+  }
+
+  if (redated.length > 0) {
+    console.warn(
+      `  ⚠ ${opts.label}: re-dated since it ran, and counted as run because its SQL is the same: ` +
+        redated
+          .map(({ entry, row }) => `${entry.tag} (when ${entry.when}, recorded as ${row.at})`)
+          .join(', '),
+    )
+  }
+
+  if (orphans.length > 0) {
+    console.warn(
+      `  ⚠ ${opts.label}: the ledger lists ${orphans.length} migration(s) with no entry in ` +
+        `${opts.dir}/${JOURNAL} (created_at ${orphans.map((r) => r.at).join(', ')}). This checkout ` +
+        'is behind, or they ran from another branch, or their entries were removed.',
+    )
+  }
+
+  // A checkout behind the main branch passes `requireMerged` with fewer
+  // migrations than were merged, and nothing else would say one has not run.
+  const { main } = opts
+  const mainJournal = main?.read(JOURNAL)
+  const behind = (mainJournal === undefined ? [] : journalEntries(mainJournal)).filter((entry) => {
+    if (entries.some((e) => e.tag === entry.tag)) return false
+    const sql = main!.read(`${entry.tag}.sql`)
+    const hash = sql === undefined ? undefined : sqlHash(sql)
+    return !rows.some((row) => row.at === entry.when || row.hash === hash)
+  })
+  if (behind.length > 0) {
+    console.warn(
+      `  ⚠ ${opts.label}: on ${main!.ref} and neither in this checkout nor in the database: ` +
+        `${behind.map((e) => e.tag).join(', ')}. This checkout is behind: bring it up to date and ` +
+        'apply again to run them.',
+    )
+  }
+
+  if (pending.length > 0) {
+    const newest = Math.max(...rows.map((row) => row.at), 0)
+    const records = pending.map(
+      (entry) =>
+        `INSERT INTO __drizzle_migrations (hash, created_at) VALUES ('${entry.hash}', ${entry.when});`,
+    )
+    throw new Error(
+      `${opts.label}: ${pending.length} migration(s) in ${opts.dir} did not run: ` +
+        `${pending.map((e) => `${e.tag} (when ${e.when})`).join(', ')}. drizzle runs only entries ` +
+        `dated later than the last one it recorded (${newest}). To run one, give it a later "when" ` +
+        `in ${JOURNAL} and apply again. Know that this runs its SQL a second time on any database ` +
+        'that already ran it.\nIf its SQL did run on this database (by hand) and was never ' +
+        'recorded, record it instead. That is safe only if it really ran: a recorded migration is ' +
+        'never run.\n  ' +
+        records.join('\n  '),
+    )
+  }
+  console.log(`  Ledger read back: none of ${entries.length} migration(s) is pending`)
 }
 
 export const tursoModule = defineModule({
@@ -102,6 +264,15 @@ export const tursoModule = defineModule({
      * after database creation. Idempotent.
      */
     migrationsDir: z.string().optional(),
+    /**
+     * Run `migrationsDir` only when every migration the journal names (its
+     * `.sql` file and its journal entry) is on the main branch of the remote;
+     * otherwise the apply stops before anything is touched. `true` takes the
+     * branch the remote's HEAD names, `{ branch }` another. Set it on
+     * production and `false` on a preview: unset, each apply says it is. `ZBC_ALLOW_UNMERGED` lets named
+     * files through for one run; see `../../src/merged`.
+     */
+    requireMerged: requireMergedSchema,
   }),
   outputs: z.object({
     databaseUrl: z.string(),
@@ -109,6 +280,30 @@ export const tursoModule = defineModule({
   }),
   async apply(config, ctx) {
     const apiToken = ctx.secret('TURSO_API_TOKEN')
+    const label = `turso "${config.dbName}"`
+
+    // Before anything is called: a database must not be left behind a folder
+    // that cannot run.
+    const { migrationsDir } = config
+    const folder = migrationsDir ? path.resolve(ctx.projectRoot, migrationsDir) : ''
+    const main = guardMerged({
+      setting: config.requireMerged,
+      label,
+      database: config.dbName,
+      projectRoot: ctx.projectRoot,
+      dir: migrationsDir || undefined,
+      files: () => readJournal(folder).map((e) => `${e.tag}.sql`),
+      // The entry decides whether and how the file runs, so it is merged too.
+      decidedBy: {
+        here: (file) => runsAs(entryOf(readJournal(folder), file)!),
+        there: (file, branch) => {
+          const text = branch.read(JOURNAL)
+          const entry = text === undefined ? undefined : entryOf(journalEntries(text), file)
+          return entry && runsAs(entry)
+        },
+        why: `its entry in ${JOURNAL} is not on that branch`,
+      },
+    })
 
     // Imported here rather than at the top of the file, the way the migration
     // dependencies below already are: a consumer that vendors zbc-core but
@@ -170,13 +365,11 @@ export const tursoModule = defineModule({
     const databaseUrl = `libsql://${hostname}`
 
     if (config.migrationsDir) {
-      const { resolve } = await import('node:path')
       const { createClient: createLibsqlClient } =
         await importOptional<LibsqlClientModule>('@libsql/client')
       const { drizzle } = await importOptional<DrizzleLibsqlModule>('drizzle-orm/libsql')
       const { migrate } = await importOptional<DrizzleMigratorModule>('drizzle-orm/libsql/migrator')
 
-      const folder = resolve(ctx.projectRoot, config.migrationsDir)
       const migrationClient = createLibsqlClient({
         url: databaseUrl,
         authToken: tokenResponse.jwt,
@@ -187,6 +380,7 @@ export const tursoModule = defineModule({
 
       console.log(`  Applying migrations from ${folder}`)
       await migrate(migrationDb, { migrationsFolder: folder })
+      await proveApplied(migrationClient, folder, { label, dir: config.migrationsDir, main })
       console.log(`  ✓ Migrations applied`)
 
       migrationClient.close()

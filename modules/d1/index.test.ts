@@ -47,6 +47,14 @@ function installFetchStub(opts: {
     const respond = (result: unknown, extra: Record<string, unknown> = {}) =>
       new Response(JSON.stringify({ success: true, errors: [], result, ...extra }), { status: 200 })
 
+    // The ledger the stub wrangler below writes, answered in the query
+    // endpoint's shape: one result per statement, its rows under `results`.
+    if (url.pathname.endsWith('/query') && String(call.body?.sql).includes('d1_migrations')) {
+      const file = process.env.STUB_LEDGER
+      const names = file && fs.existsSync(file) ? fs.readFileSync(file, 'utf8').split('\n') : []
+      return respond([{ success: true, results: names.filter(Boolean).map((name) => ({ name })) }])
+    }
+
     const overridden = opts.override?.(method, url.pathname, call.body)
     if (overridden) return new Response(JSON.stringify(overridden[0]), { status: overridden[1] })
 
@@ -430,6 +438,20 @@ describe('apiToken from an imported instance', () => {
   })
 })
 
+/** Everything `run` printed. */
+const said = async (run: () => Promise<unknown>): Promise<string> => {
+  const lines: string[] = []
+  const { log, warn } = console
+  console.log = console.warn = (...args: unknown[]) => void lines.push(args.join(' '))
+  try {
+    await run()
+  } finally {
+    console.log = log
+    console.warn = warn
+  }
+  return lines.join('\n')
+}
+
 /**
  * `migrationsDir`: a versioned history applied by wrangler's own migrator, on
  * this instance's apply, so a Worker that imports the database is deployed
@@ -455,6 +477,20 @@ describe('migrationsDir', () => {
 } >> "$STUB_LOG"
 if [ -n "$STUB_FAIL" ]; then echo "Migration 0002_bad.sql failed" >&2; exit 1; fi
 if [ -n "$STUB_UP_TO_DATE" ]; then echo "✅ No migrations to apply!"; exit 0; fi
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "--config" ]; then
+    dir=$(sed -n 's/.*"migrations_dir":"\\([^"]*\\)".*/\\1/p' "$arg")
+  fi
+  prev="$arg"
+done
+# Regular .sql files only, each once: what wrangler's migrator records.
+for file in "$dir"/*.sql; do
+  [ -f "$file" ] && [ ! -L "$file" ] || continue
+  name=$(basename "$file")
+  [ "$name" = "$STUB_SKIP" ] && continue
+  grep -qx "$name" "$STUB_LEDGER" 2>/dev/null || echo "$name" >> "$STUB_LEDGER"
+done
 echo "Migrations to be applied: 0001_init.sql"
 echo "✅ 0001_init.sql"
 exit 0
@@ -465,6 +501,9 @@ exit 0
     delete process.env.STUB_LOG
     delete process.env.STUB_FAIL
     delete process.env.STUB_UP_TO_DATE
+    delete process.env.STUB_SKIP
+    delete process.env.STUB_LEDGER
+    delete process.env.CLOUDFLARE_ENV
     for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true })
   })
 
@@ -478,6 +517,7 @@ exit 0
     fs.writeFileSync(join(root, 'db', 'migrations', '0001_init.sql'), 'CREATE TABLE t (id TEXT);\n')
     const log = join(root, 'calls.log')
     process.env.STUB_LOG = log
+    process.env.STUB_LEDGER = join(root, 'ledger')
     return { root, log }
   }
 
@@ -668,6 +708,7 @@ exit 0
   test('an existing, already-migrated database is adopted: no create, same id, nothing applied', async () => {
     const { root, log } = project()
     process.env.STUB_UP_TO_DATE = '1'
+    fs.writeFileSync(process.env.STUB_LEDGER!, '0001_init.sql\n')
     const calls = installFetchStub({
       databases: [
         ['northfield-other', 'uuid-other'],
@@ -681,7 +722,8 @@ exit 0
 
     expect(out).toEqual({ databaseName: 'northfield-forms', databaseId: 'uuid-live-forms' })
     // Every API call was a read: no create, no rename, no delete.
-    expect(calls.filter((c) => c.method !== 'GET')).toEqual([])
+    expect(calls.filter((c) => c.method !== 'GET' && !c.path.endsWith('/query'))).toEqual([])
+    expect(sql(calls)).toEqual(['SELECT name FROM d1_migrations ORDER BY id'])
     // Wrangler was asked once, about the live database by its live id.
     const [run, ...rest] = runs(log)
     expect(rest).toHaveLength(0)
@@ -690,6 +732,94 @@ exit 0
       database_name: 'northfield-forms',
       database_id: 'uuid-live-forms',
     })
+  })
+
+  /** Apply the project's `db/migrations`, answering with the error or undefined. */
+  const migrate = (root: string) =>
+    d1Module
+      .apply(
+        config({ databaseName: 'northfield-forms', migrationsDir: 'db/migrations' }),
+        createTestContext({ secrets: { CLOUDFLARE_API_TOKEN: 'tok' }, projectRoot: root }),
+      )
+      .then(
+        () => undefined,
+        (e: Error) => e,
+      )
+
+  test('a migration wrangler exits 0 without recording fails the apply, by name', async () => {
+    const { root } = project()
+    fs.writeFileSync(join(root, 'db', 'migrations', '0002_more.sql'), 'CREATE TABLE u (id);\n')
+    process.env.STUB_SKIP = '0002_more.sql'
+    installFetchStub({ databases: [['northfield-forms', 'uuid-forms']] })
+    const error = await migrate(root)
+    expect(error?.message).toContain(
+      '1 migration(s) in db/migrations are still pending after wrangler d1 migrations apply: 0002_more.sql.',
+    )
+    expect(error?.message).toContain('database uuid-forms')
+  })
+
+  test('a symlinked migration, which wrangler skips, is named', async () => {
+    const { root } = project()
+    fs.writeFileSync(join(root, 'shared.sql'), 'CREATE TABLE s (id);\n')
+    fs.symlinkSync(join(root, 'shared.sql'), join(root, 'db', 'migrations', '0002_link.sql'))
+    installFetchStub({ databases: [['northfield-forms', 'uuid-forms']] })
+    expect((await migrate(root))?.message).toContain('0002_link.sql')
+  })
+
+  test('the ledger is read on an apply where wrangler had nothing to apply', async () => {
+    const { root } = project()
+    process.env.STUB_UP_TO_DATE = '1'
+    installFetchStub({ databases: [['northfield-forms', 'uuid-forms']] })
+    expect((await migrate(root))?.message).toContain('0001_init.sql')
+  })
+
+  test('a ledger row with no file is said, and does not fail the apply', async () => {
+    const { root } = project()
+    fs.writeFileSync(process.env.STUB_LEDGER!, '0001_init.sql\n0009_elsewhere.sql\n')
+    installFetchStub({ databases: [['northfield-forms', 'uuid-forms']] })
+    const output = await said(async () => expect(await migrate(root)).toBeUndefined())
+    expect(output).toContain(
+      'the ledger lists 1 migration(s) with no file in db/migrations: 0009_elsewhere.sql.',
+    )
+    expect(output).toContain('none of 1 migration(s) is pending')
+  })
+
+  test('a ledger that cannot be read back fails the apply', async () => {
+    const { root } = project()
+    installFetchStub({ databases: [['northfield-forms', 'uuid-forms']] })
+    const stubbed = globalThis.fetch
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) =>
+      String(input).endsWith('/query')
+        ? new Response(
+            JSON.stringify({
+              success: false,
+              errors: [{ code: 7500, message: 'no such table: d1_migrations' }],
+              result: null,
+            }),
+            { status: 400 },
+          )
+        : stubbed(input, init)) as typeof fetch
+    const error = await migrate(root)
+    expect(error?.message).toContain('nothing shows the migrations ran')
+    expect(error?.message).toContain('no such table: d1_migrations')
+  })
+
+  test('CLOUDFLARE_ENV cannot pick another environment: wrangler is told the top level, and it is said', async () => {
+    const { root, log } = project()
+    process.env.CLOUDFLARE_ENV = 'staging'
+    installFetchStub({ databases: [['northfield-forms', 'uuid-forms']] })
+    const output = await said(() => migrate(root))
+    expect(runs(log)[0]!.argv).toContain('--env=')
+    expect(output).toContain(
+      'CLOUDFLARE_ENV=staging is not applied to migrations: they go to database "northfield-forms" (uuid-forms)',
+    )
+  })
+
+  test('requireMerged without migrationsDir is refused', async () => {
+    installFetchStub({ databases: [] })
+    await expect(d1Module.apply(config({ requireMerged: true }), ctx())).rejects.toThrow(
+      /declares no migrationsDir/,
+    )
   })
 
   test('unset, wrangler is never run', async () => {
