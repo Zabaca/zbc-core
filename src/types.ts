@@ -48,7 +48,8 @@ export interface ModulePlan<TOutputs> {
  * Run only by `zbc plan`. It gets the context `apply` gets, so both can call
  * one function that reads the provider and decides; `ctx.output` throws for an
  * output that exists only after an apply. The engine lets `fetch` read and
- * nothing else: no write, no process, no file.
+ * nothing else: no write, no file, and no process but the git reads of
+ * `requireMerged`.
  */
 export type PlanFn<TConfig, TOutputs> = (
   config: TConfig,

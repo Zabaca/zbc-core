@@ -391,6 +391,42 @@ function refuseUnrunnable(
   }
 }
 
+/** Apply's own merged check, asked with reads alone, as a line of a plan. */
+function mergedStep(
+  config: {
+    databaseName: string
+    migrationsDir?: string
+    requireMerged?: boolean | { branch: string }
+  },
+  projectRoot: string,
+  folder: string,
+): PlanStep {
+  try {
+    const main = guardMerged({
+      setting: config.requireMerged,
+      label: `d1 "${config.databaseName}"`,
+      database: config.databaseName,
+      projectRoot,
+      dir: config.migrationsDir,
+      files: () => sqlFiles(folder),
+      readOnly: true,
+    })
+    const { ref, allowed } = main!
+    const why = allowed
+      ? `${allowed.join(', ')}: not as ${ref} holds, and let through by ZBC_ALLOW_UNMERGED`
+      : `passes against ${ref}`
+    return { action: 'keep', what: 'merged check', why }
+  } catch (err) {
+    const { message, cause } = err as Error
+    if ((err as { [key: symbol]: unknown })[Symbol.for('zbc.merged.refused')]) {
+      return { action: 'unknown', what: 'an apply would fail', why: message, applyFails: true }
+    }
+    // Not read, or not to be read without fetching: neither passed nor refused.
+    const why = (cause as Error | undefined)?.message ?? message
+    return { action: 'unknown', what: 'whether they are merged', why }
+  }
+}
+
 export const d1Module = defineModule({
   name: 'd1',
   configSchema: z.object({
@@ -618,13 +654,7 @@ export const d1Module = defineModule({
           steps.push({ action: 'create', what: `migration ${file}`, why: 'not in the ledger' })
         }
         // With nothing pending too: apply's check is of the whole folder.
-        if (config.requireMerged) {
-          steps.push({
-            action: 'unknown',
-            what: 'whether they are merged',
-            why: "requireMerged is on: an apply checks every file in the folder against the main branch, pending or not, and refuses any that differs. That starts git, which a plan doesn't",
-          })
-        }
+        if (config.requireMerged) steps.push(mergedStep(config, ctx.projectRoot, folder))
         const applied = files.length - pending.length
         if (applied > 0) {
           steps.push({ action: 'keep', what: `${applied} migration(s)`, why: 'in the ledger' })
