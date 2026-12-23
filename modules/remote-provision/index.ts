@@ -15,7 +15,7 @@ import {
 // Same digest, same marker file, same stdin delivery; the transport is SSH
 // instead of `incus exec`. That swap brings the one problem Incus does not
 // have: the target can be unreachable, and unreachable is not the same as
-// broken. The vultr exit node is reachable over the tailnet normally and over
+// broken. An exit node is reachable over the tailnet normally and over
 // its public IP when the tailnet is precisely what failed, which is the case
 // this module is most needed in. So `hosts` is an ordered list, tried in turn,
 // and the apply log says which one answered.

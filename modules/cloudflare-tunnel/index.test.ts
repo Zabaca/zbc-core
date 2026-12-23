@@ -104,7 +104,7 @@ function installFetch(world: World): void {
 
     // ── zones and records ────────────────────────────────────────────────
     if (pathname === '/client/v4/zones') {
-      return ok([{ id: ZONE_ID, name: searchParams.get('name') ?? 'cedarpad.com' }])
+      return ok([{ id: ZONE_ID, name: searchParams.get('name') ?? 'example.com' }])
     }
     if (pathname === `/client/v4/zones/${ZONE_ID}/dns_records`) {
       if (method === 'GET') {
@@ -148,22 +148,22 @@ afterAll(() => fs.rmSync(ROOT, { recursive: true, force: true }))
 
 const tempFile = (name: string) => path.join(fs.mkdtempSync(path.join(ROOT, 'cf-tunnel-')), name)
 
-/** The instance under test, mirroring the shape dev-ws-tunnel will use. */
+/** The instance under test, mirroring the shape dev-box-tunnel will use. */
 function instanceConfig(overrides: Record<string, unknown> = {}) {
   return {
     accountId: ACCOUNT,
-    tunnelName: 'dev-ws',
-    apiToken: { from: 'dev-ws-token', output: 'tokenValue' },
-    zone: 'cedarpad.com',
+    tunnelName: 'dev-box',
+    apiToken: { from: 'dev-box-token', output: 'tokenValue' },
+    zone: 'example.com',
     ingress: [
-      { hostname: 'ws.cedarpad.com', path: '^/__(boot|status)$', service: 'http://127.0.0.1:4599' },
-      { hostname: 'ws.cedarpad.com', service: 'http://127.0.0.1:4510' },
+      { hostname: 'ws.example.com', path: '^/__(boot|status)$', service: 'http://127.0.0.1:4599' },
+      { hostname: 'ws.example.com', service: 'http://127.0.0.1:4510' },
     ],
     ...overrides,
   }
 }
 
-const ctx = { secrets: {}, imports: { 'dev-ws-token': { tokenValue: 'api-token' } } }
+const ctx = { secrets: {}, imports: { 'dev-box-token': { tokenValue: 'api-token' } } }
 
 const apply = (config: Record<string, unknown>) =>
   cloudflareTunnelModule.apply(
@@ -176,32 +176,30 @@ const apply = (config: Record<string, unknown>) =>
 describe('buildIngress', () => {
   test('appends the catch-all Cloudflare requires and preserves rule order', () => {
     const built = buildIngress([
-      { hostname: 'ws.cedarpad.com', path: '^/__boot$', service: 'http://127.0.0.1:4599' },
-      { hostname: 'ws.cedarpad.com', service: 'http://127.0.0.1:4510' },
+      { hostname: 'ws.example.com', path: '^/__boot$', service: 'http://127.0.0.1:4599' },
+      { hostname: 'ws.example.com', service: 'http://127.0.0.1:4510' },
     ])
     expect(built).toEqual([
-      { hostname: 'ws.cedarpad.com', path: '^/__boot$', service: 'http://127.0.0.1:4599' },
-      { hostname: 'ws.cedarpad.com', service: 'http://127.0.0.1:4510' },
+      { hostname: 'ws.example.com', path: '^/__boot$', service: 'http://127.0.0.1:4599' },
+      { hostname: 'ws.example.com', service: 'http://127.0.0.1:4510' },
       { service: 'http_status:404' },
     ])
   })
 
   test('the catch-all is a 404, not the last declared origin', () => {
-    const last = buildIngress([{ hostname: 'a.cedarpad.com', service: 'http://127.0.0.1:1' }]).at(
-      -1,
-    )
+    const last = buildIngress([{ hostname: 'a.example.com', service: 'http://127.0.0.1:1' }]).at(-1)
     expect(last).toEqual({ service: 'http_status:404' })
   })
 })
 
 describe('ingressDiffers', () => {
   const desired = buildIngress([
-    { hostname: 'ws.cedarpad.com', path: '^/x$', service: 'http://127.0.0.1:4599' },
+    { hostname: 'ws.example.com', path: '^/x$', service: 'http://127.0.0.1:4599' },
   ])
 
   test('key order and absent-vs-undefined are not drift', () => {
     const actual = [
-      { service: 'http://127.0.0.1:4599', path: '^/x$', hostname: 'ws.cedarpad.com' },
+      { service: 'http://127.0.0.1:4599', path: '^/x$', hostname: 'ws.example.com' },
       { service: 'http_status:404', hostname: undefined },
     ]
     expect(ingressDiffers(desired, actual)).toBe(false)
@@ -209,19 +207,19 @@ describe('ingressDiffers', () => {
 
   test('a changed origin port is drift', () => {
     const actual = buildIngress([
-      { hostname: 'ws.cedarpad.com', path: '^/x$', service: 'http://127.0.0.1:4510' },
+      { hostname: 'ws.example.com', path: '^/x$', service: 'http://127.0.0.1:4510' },
     ])
     expect(ingressDiffers(desired, actual)).toBe(true)
   })
 
   test('reordered rules are drift: cloudflared takes the first match', () => {
     const two = buildIngress([
-      { hostname: 'ws.cedarpad.com', path: '^/x$', service: 'http://127.0.0.1:4599' },
-      { hostname: 'ws.cedarpad.com', service: 'http://127.0.0.1:4510' },
+      { hostname: 'ws.example.com', path: '^/x$', service: 'http://127.0.0.1:4599' },
+      { hostname: 'ws.example.com', service: 'http://127.0.0.1:4510' },
     ])
     const swapped = buildIngress([
-      { hostname: 'ws.cedarpad.com', service: 'http://127.0.0.1:4510' },
-      { hostname: 'ws.cedarpad.com', path: '^/x$', service: 'http://127.0.0.1:4599' },
+      { hostname: 'ws.example.com', service: 'http://127.0.0.1:4510' },
+      { hostname: 'ws.example.com', path: '^/x$', service: 'http://127.0.0.1:4599' },
     ])
     expect(ingressDiffers(two, swapped)).toBe(true)
   })
@@ -232,30 +230,30 @@ describe('assertHostnamesInZone', () => {
     expect(() =>
       assertHostnamesInZone(
         [
-          { hostname: 'ws.cedarpad.com', service: 's' },
-          { hostname: 'cedarpad.com', service: 's' },
+          { hostname: 'ws.example.com', service: 's' },
+          { hostname: 'example.com', service: 's' },
         ],
-        'cedarpad.com',
+        'example.com',
       ),
     ).not.toThrow()
   })
 
   test('rejects a hostname in another zone', () => {
     expect(() =>
-      assertHostnamesInZone([{ hostname: 'ws.zabaca.com', service: 's' }], 'cedarpad.com'),
+      assertHostnamesInZone([{ hostname: 'ws.example.org', service: 's' }], 'example.com'),
     ).toThrow(/not inside zone/)
   })
 
   test('rejects a suffix that is not a label boundary', () => {
     expect(() =>
-      assertHostnamesInZone([{ hostname: 'notcedarpad.com', service: 's' }], 'cedarpad.com'),
+      assertHostnamesInZone([{ hostname: 'notexample.com', service: 's' }], 'example.com'),
     ).toThrow(/not inside zone/)
   })
 })
 
 describe('planRecord', () => {
   test('creates when the name is free', () => {
-    expect(planRecord('ws.cedarpad.com', TUNNEL_ID, [])).toEqual({ kind: 'create' })
+    expect(planRecord('ws.example.com', TUNNEL_ID, [])).toEqual({ kind: 'create' })
   })
 
   test('is unchanged when a proxied CNAME already points at this tunnel', () => {
@@ -263,12 +261,12 @@ describe('planRecord', () => {
       {
         id: 'rec-1',
         type: 'CNAME',
-        name: 'ws.cedarpad.com',
+        name: 'ws.example.com',
         content: tunnelTarget(TUNNEL_ID),
         proxied: true,
       },
     ]
-    expect(planRecord('ws.cedarpad.com', TUNNEL_ID, existing)).toEqual({
+    expect(planRecord('ws.example.com', TUNNEL_ID, existing)).toEqual({
       kind: 'unchanged',
       id: 'rec-1',
     })
@@ -280,12 +278,12 @@ describe('planRecord', () => {
       {
         id: 'rec-1',
         type: 'CNAME',
-        name: 'ws.cedarpad.com',
+        name: 'ws.example.com',
         content: tunnelTarget(other),
         proxied: true,
       },
     ]
-    expect(planRecord('ws.cedarpad.com', TUNNEL_ID, existing)).toEqual({
+    expect(planRecord('ws.example.com', TUNNEL_ID, existing)).toEqual({
       kind: 'update',
       id: 'rec-1',
     })
@@ -296,23 +294,23 @@ describe('planRecord', () => {
       {
         id: 'rec-1',
         type: 'CNAME',
-        name: 'ws.cedarpad.com',
+        name: 'ws.example.com',
         content: tunnelTarget(TUNNEL_ID),
         proxied: false,
       },
     ]
-    expect(planRecord('ws.cedarpad.com', TUNNEL_ID, existing)).toEqual({
+    expect(planRecord('ws.example.com', TUNNEL_ID, existing)).toEqual({
       kind: 'update',
       id: 'rec-1',
     })
   })
 
-  // The guard that lets this module share cedarpad.com with wrangler.
+  // The guard that lets this module share example.com with wrangler.
   test('REFUSES to overwrite a wrangler custom-domain style A record', () => {
     const existing = [
-      { id: 'rec-1', type: 'A', name: 'app.cedarpad.com', content: '192.0.2.1', proxied: true },
+      { id: 'rec-1', type: 'A', name: 'app.example.com', content: '192.0.2.1', proxied: true },
     ]
-    expect(() => planRecord('app.cedarpad.com', TUNNEL_ID, existing)).toThrow(
+    expect(() => planRecord('app.example.com', TUNNEL_ID, existing)).toThrow(
       /already holds A -> 192\.0\.2\.1/,
     )
   })
@@ -322,20 +320,20 @@ describe('planRecord', () => {
       {
         id: 'rec-1',
         type: 'CNAME',
-        name: 'ws.cedarpad.com',
+        name: 'ws.example.com',
         content: 'origin.example.net',
         proxied: true,
       },
     ]
-    expect(() => planRecord('ws.cedarpad.com', TUNNEL_ID, existing)).toThrow(/refusing to apply/)
+    expect(() => planRecord('ws.example.com', TUNNEL_ID, existing)).toThrow(/refusing to apply/)
   })
 
   test('REFUSES a name holding more than one record', () => {
     const existing = [
-      { id: 'rec-1', type: 'A', name: 'ws.cedarpad.com', content: '192.0.2.1' },
-      { id: 'rec-2', type: 'A', name: 'ws.cedarpad.com', content: '192.0.2.2' },
+      { id: 'rec-1', type: 'A', name: 'ws.example.com', content: '192.0.2.1' },
+      { id: 'rec-2', type: 'A', name: 'ws.example.com', content: '192.0.2.2' },
     ]
-    expect(() => planRecord('ws.cedarpad.com', TUNNEL_ID, existing)).toThrow(/2 DNS records/)
+    expect(() => planRecord('ws.example.com', TUNNEL_ID, existing)).toThrow(/2 DNS records/)
   })
 })
 
@@ -372,22 +370,22 @@ describe('apply', () => {
     expect(out.createdTunnel).toBe(true)
     expect(out.changed).toBe(true)
     expect(out.runToken).toBe(`run-token-for-${TUNNEL_ID}`)
-    expect(out.hostnames).toEqual(['ws.cedarpad.com'])
+    expect(out.hostnames).toEqual(['ws.example.com'])
 
     // config_src is what makes PUT /configurations authoritative at all.
     const create = world.calls.find((c) => c.method === 'POST' && c.url.endsWith('/cfd_tunnel'))
-    expect(create?.body).toEqual({ name: 'dev-ws', config_src: 'cloudflare' })
+    expect(create?.body).toEqual({ name: 'dev-box', config_src: 'cloudflare' })
 
     expect(world.ingress.get(TUNNEL_ID)).toEqual([
-      { hostname: 'ws.cedarpad.com', path: '^/__(boot|status)$', service: 'http://127.0.0.1:4599' },
-      { hostname: 'ws.cedarpad.com', service: 'http://127.0.0.1:4510' },
+      { hostname: 'ws.example.com', path: '^/__(boot|status)$', service: 'http://127.0.0.1:4599' },
+      { hostname: 'ws.example.com', service: 'http://127.0.0.1:4510' },
       { service: 'http_status:404' },
     ])
     expect(world.records).toEqual([
       {
         id: 'rec-1',
         type: 'CNAME',
-        name: 'ws.cedarpad.com',
+        name: 'ws.example.com',
         content: tunnelTarget(TUNNEL_ID),
         proxied: true,
         ttl: 1,
@@ -419,18 +417,18 @@ describe('apply', () => {
       instanceConfig({
         ingress: [
           {
-            hostname: 'ws.cedarpad.com',
+            hostname: 'ws.example.com',
             path: '^/__(boot|status)$',
             service: 'http://127.0.0.1:4599',
           },
-          { hostname: 'ws.cedarpad.com', service: 'http://127.0.0.1:4600' },
+          { hostname: 'ws.example.com', service: 'http://127.0.0.1:4600' },
         ],
       }),
     )
 
     expect(out.changed).toBe(true)
     expect(world.ingress.get(TUNNEL_ID)?.[1]).toEqual({
-      hostname: 'ws.cedarpad.com',
+      hostname: 'ws.example.com',
       service: 'http://127.0.0.1:4600',
     })
     const dnsWrites = world.calls.filter((c) => c.method !== 'GET' && c.url.includes('dns_records'))
@@ -439,7 +437,7 @@ describe('apply', () => {
 
   test('refuses to adopt a locally-managed tunnel instead of silently no-opping', async () => {
     const world = emptyWorld()
-    world.tunnels.push({ id: TUNNEL_ID, name: 'dev-ws', config_src: 'local' })
+    world.tunnels.push({ id: TUNNEL_ID, name: 'dev-box', config_src: 'local' })
     world.ingress.set(TUNNEL_ID, [])
     installFetch(world)
 
@@ -451,7 +449,7 @@ describe('apply', () => {
     installFetch(world)
 
     await expect(
-      apply(instanceConfig({ ingress: [{ hostname: 'ws.zabaca.com', service: 'http://x' }] })),
+      apply(instanceConfig({ ingress: [{ hostname: 'ws.example.org', service: 'http://x' }] })),
     ).rejects.toThrow(/not inside zone/)
     expect(world.calls).toEqual([])
     expect(world.tunnels).toEqual([])
@@ -461,7 +459,7 @@ describe('apply', () => {
     const world = emptyWorld()
     world.tunnels.push({
       id: 'dead-tunnel',
-      name: 'dev-ws',
+      name: 'dev-box',
       config_src: 'cloudflare',
       deleted_at: '2026-01-01T00:00:00Z',
     })

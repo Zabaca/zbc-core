@@ -74,7 +74,7 @@ export interface Daemon {
    * Every guest this daemon holds, in **every** incus project.
    *
    * A second read rather than a widening of the first, because incus refuses to
-   * answer both questions at once: `--project zabaca list --all-projects` exits
+   * answer both questions at once: `--project tenant list --all-projects` exits
    * non-zero with `Can't specify --project with --all-projects` (measured on
    * this daemon, incus 6.0.0, 2026-08-18). So this one is rendered from a
    * target with the project stripped, and `incus-core` still decides the `sudo`:
@@ -315,8 +315,8 @@ export interface IncusInstance {
 
 // `incus list <remote>:` scopes the listing to an endpoint; the scope is empty
 // locally, and dropped rather than emitted so the local command is unchanged.
-// Names come back bare either way (a remote reports `dev-ws`, not
-// `build-host:dev-ws`), which is why the match below is still on config.name.
+// Names come back bare either way (a remote reports `dev-box`, not
+// `build-host:dev-box`), which is why the match below is still on config.name.
 export function inspect(daemon: Daemon, name: string): IncusInstance | null {
   const { code, out } = daemon.runStatus(
     ['list', daemon.scope, '--format json'].filter(Boolean).join(' '),
@@ -337,7 +337,7 @@ export function inspect(daemon: Daemon, name: string): IncusInstance | null {
 // created, and nothing in the diff or the output says which of the two the
 // service is now talking to.
 //
-// This happened for real on 2026-08-18: `dev-ws` was moved into `zabaca`
+// This happened for real on 2026-08-18: `dev-box` was moved into `tenant`
 // by hand and its declaration still said nothing, so for a few hours any
 // whole-environment apply would have done exactly that to a production surface.
 //
@@ -489,7 +489,7 @@ export const vmModule = defineModule({
       // **Absent means the local socket**, which is what every declaration in
       // this repo says and what the module keeps saying for
       // agent-vm, ci-runner and agent-base. A guest owned by another repo names
-      // one, and the commands become `incus --project zabaca … build-host:<name>`
+      // one, and the commands become `incus --project tenant … build-host:<name>`
       // with `sudo` substituted away rather than added to.
       target: incusTargetSchema.optional(),
       // No default: this names a real user created on every guest this module

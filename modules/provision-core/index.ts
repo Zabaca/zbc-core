@@ -7,7 +7,7 @@ import { resolveOutput } from '../../src/context'
 //
 // Two transports use this. vm-provision reaches Incus guests over `incus exec`:
 // no IP, no keys, no waiting for sshd. remote-provision reaches machines we
-// do not host (the vultr exit node) over SSH. Everything below is identical
+// do not host (an exit node) over SSH. Everything below is identical
 // for both, and duplicating it would mean two digests that drift.
 
 export const MARKER_DIR = '/var/lib/zbc-provision'

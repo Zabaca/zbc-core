@@ -290,7 +290,7 @@ test('converges a drifted display name with the mask IAM reads', async () => {
 
 test('retries the keys endpoint while a just-created account 404s it', async () => {
   const stub = installFetchStub({ keysListStatus: 404 })
-  // The window ceo and foothill each hand-rolled a retry loop around: it is
+  // The window two projects each hand-rolled a retry loop around: it is
   // inside apply, before `ready` is ever consulted.
   setTimeout(() => {
     stub.state.keysListStatus = undefined

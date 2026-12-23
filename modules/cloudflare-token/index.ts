@@ -118,7 +118,7 @@ export function deriveS3Credentials(
  * A granted READ permission group, and the call that proves the minted token
  * may actually exercise it.
  *
- * Read groups only, and that is the whole design. leeandco's token carried
+ * Read groups only, and that is the whole design. One project's token carried
  * `D1 Read` and `D1 Write` and was refused by D1 with error 10000 about five
  * seconds after it was minted; write does not imply read on Cloudflare, so a
  * write-only grant has no safe probe here: asking anyway would fail forever on

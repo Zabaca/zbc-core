@@ -26,7 +26,7 @@ import {
   vmModule,
 } from './index'
 
-const KEY_A = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleKeyA james@mac'
+const KEY_A = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleKeyA sam@laptop'
 const KEY_B = 'ssh-rsa AAAAB3NzaC1yc2EAAAADAQABExampleKeyB deploy@build-host'
 
 const parse = (s: string) => Bun.YAML.parse(s) as Record<string, any>
@@ -108,7 +108,7 @@ describe('renderCloudInit', () => {
   })
 
   test('survives a key comment containing a comma', () => {
-    const tricky = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleKeyC james, personal laptop'
+    const tricky = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleKeyC sam, personal laptop'
     const parsed = parse(renderCloudInit({ sshUser: 'deploy', authorizedKeys: [tricky] }))
     expect(parsed.users[0].ssh_authorized_keys).toEqual([tricky])
   })
@@ -640,7 +640,7 @@ function fakeIncus(options: FakeOptions = {}) {
    *
    * A reference without this endpoint's scope is a reference to somewhere else,
    * so it is a miss here rather than a hit, which is the whole point. `incus
-   * --project zabaca start dev-ws` is well-formed and acts on the local
+   * --project tenant start dev-box` is well-formed and acts on the local
    * daemon; a fake that shrugged the scope off would let that pass.
    */
   const guestOr404 = (ref: string): FakeGuest =>
@@ -1197,7 +1197,7 @@ describe('destroy', () => {
 // ── Absent means local, and "local" is these exact bytes ────────────────────
 //
 // `target` is what lets this module name a remote endpoint, and the whole
-// safety property of it is the *absent* case: eight dev-ws instances
+// safety property of it is the *absent* case: eight dev-box instances
 // plus agent-vm, ci-runner and agent-base declare no target and are running
 // production surfaces, so a declaration without one has to keep issuing the
 // commands it issued before the option existed.
@@ -1210,8 +1210,8 @@ describe('destroy', () => {
 
 // ── The guest that is already here, in another incus project ───────────────
 //
-// A trap found in practice, and not hypothetical: `dev-ws`
-// was moved into the `zabaca` project by hand on 2026-08-18 and its declaration
+// A trap found in practice, and not hypothetical: `dev-box`
+// was moved into the `tenant` project by hand on 2026-08-18 and its declaration
 // still said nothing, so an apply would have looked in `default`, found nothing,
 // and built a second empty guest of the same name beside a production surface.
 // `incus init` would have reported success.
@@ -1219,11 +1219,11 @@ describe('destroy', () => {
 describe('findGuestInAnotherProject', () => {
   const rows = [
     { name: 'agent-vm', project: 'default' },
-    { name: 'dev-ws', project: 'zabaca' },
+    { name: 'dev-box', project: 'tenant' },
   ]
 
   test('answers with the project holding a guest of that name', () => {
-    expect(findGuestInAnotherProject(rows, 'dev-ws')).toBe('zabaca')
+    expect(findGuestInAnotherProject(rows, 'dev-box')).toBe('tenant')
   })
 
   test('a name nothing on the daemon carries is no finding', () => {
@@ -1241,32 +1241,32 @@ describe('findGuestInAnotherProject', () => {
     // The direction that makes findings disappear: read as "no clash", a moved
     // incus JSON shape would retire this guard in silence and put the create
     // path straight back where it was.
-    expect(() => findGuestInAnotherProject([{ name: 'dev-ws' }], 'dev-ws')).toThrow(
+    expect(() => findGuestInAnotherProject([{ name: 'dev-box' }], 'dev-box')).toThrow(
       /shape has moved/,
     )
-    expect(() => findGuestInAnotherProject([{ name: 'dev-ws', project: '  ' }], 'dev-ws')).toThrow(
-      /shape has moved/,
-    )
+    expect(() =>
+      findGuestInAnotherProject([{ name: 'dev-box', project: '  ' }], 'dev-box'),
+    ).toThrow(/shape has moved/)
   })
 
   test('but an unrelated row with no project is not this guard’s business', () => {
     // Deliberate scope: a name that cannot match cannot produce a finding
     // either way, and failing every create over some other guest's shape is
     // what gets a guard switched off.
-    expect(findGuestInAnotherProject([{ name: 'agent-vm' }], 'dev-ws')).toBeNull()
+    expect(findGuestInAnotherProject([{ name: 'agent-vm' }], 'dev-box')).toBeNull()
   })
 })
 
 describe('renderCrossProjectRefusal', () => {
   test('names the guest, where it is, and where the declaration was looking', () => {
     const message = renderCrossProjectRefusal({
-      name: 'dev-ws',
-      found: 'zabaca',
+      name: 'dev-box',
+      found: 'tenant',
       declared: 'default',
       verb: 'create',
     })
-    expect(message).toContain('dev-ws')
-    expect(message).toContain('`zabaca`')
+    expect(message).toContain('dev-box')
+    expect(message).toContain('`tenant`')
     expect(message).toContain('`default`')
   })
 
@@ -1275,63 +1275,63 @@ describe('renderCrossProjectRefusal', () => {
     expect(
       renderCrossProjectRefusal({
         name: 'ws',
-        found: 'zabaca',
+        found: 'tenant',
         declared: 'default',
         verb: 'create',
       }),
-    ).toContain("target: { project: 'zabaca' }")
+    ).toContain("target: { project: 'tenant' }")
   })
 
   test('and the move, in the order incus requires: stop, move, start', () => {
     const lines = renderCrossProjectRefusal({
       name: 'ws',
-      found: 'zabaca',
+      found: 'tenant',
       declared: 'default',
       verb: 'create',
     }).split('\n')
     const moves = lines.filter((line) => /incus (stop|move|start)/.test(line))
     expect(moves.map((line) => line.trim().split(' ')[1])).toEqual(['stop', 'move', 'start'])
-    expect(moves[1]).toContain('--project zabaca --target-project default')
+    expect(moves[1]).toContain('--project tenant --target-project default')
   })
 
   test('with no project declared, it offers no move commands at all', () => {
     // The destination would be "whatever this endpoint defaults to", which is
     // not a `--target-project` value. Printing one would be inventing a command
     // rather than quoting one, and the reader would run it.
-    const message = renderCrossProjectRefusal({ name: 'ws', found: 'zabaca', verb: 'create' })
+    const message = renderCrossProjectRefusal({ name: 'ws', found: 'tenant', verb: 'create' })
     expect(message).not.toContain('incus move')
-    expect(message).toContain("target: { project: 'zabaca' }")
+    expect(message).toContain("target: { project: 'tenant' }")
   })
 
   test('the delete case says what did not happen, not what would not have', () => {
-    const message = renderCrossProjectRefusal({ name: 'ws', found: 'zabaca', verb: 'delete' })
+    const message = renderCrossProjectRefusal({ name: 'ws', found: 'tenant', verb: 'delete' })
     expect(message).toContain('Nothing was deleted')
     expect(message).not.toContain('second, empty')
   })
 })
 
 describe('the apply refuses to create a guest that already exists elsewhere', () => {
-  test('the exact case: the declaration says default, the guest is in zabaca', async () => {
-    const daemon = fakeIncus({ elsewhere: [{ name: 'dev-ws', project: 'zabaca' }] })
+  test('the exact case: the declaration says default, the guest is in tenant', async () => {
+    const daemon = fakeIncus({ elsewhere: [{ name: 'dev-box', project: 'tenant' }] })
 
-    await expect(applyVm(daemon, declare('dev-ws'))).rejects.toThrow(/holds a guest called/)
+    await expect(applyVm(daemon, declare('dev-box'))).rejects.toThrow(/holds a guest called/)
 
     // The claim that matters is not the throw: it is that nothing was built.
     // `mutations` excludes reads, so an empty one means no init, no config set,
     // no start reached the daemon.
     expect(daemon.mutations).toEqual([])
-    expect(daemon.guests.has('dev-ws')).toBe(false)
+    expect(daemon.guests.has('dev-box')).toBe(false)
   })
 
   test('and the message is the one that names both ways out', async () => {
     const daemon = fakeIncus({
-      endpoint: { project: 'zabaca' },
-      elsewhere: [{ name: 'dev-ws', project: 'default' }],
+      endpoint: { project: 'tenant' },
+      elsewhere: [{ name: 'dev-box', project: 'default' }],
     })
 
     await expect(
-      applyVm(daemon, declare('dev-ws', { target: { project: 'zabaca' } })),
-    ).rejects.toThrow(/incus move dev-ws dev-ws --project default --target-project zabaca/)
+      applyVm(daemon, declare('dev-box', { target: { project: 'tenant' } })),
+    ).rejects.toThrow(/incus move dev-box dev-box --project default --target-project tenant/)
   })
 
   test('a guest of that name in THIS project is a converge, not a clash', async () => {
@@ -1339,11 +1339,11 @@ describe('the apply refuses to create a guest that already exists elsewhere', ()
     // switched off. It cannot happen by construction: the cross-project read is
     // only reached once the scoped read came back empty.
     const daemon = fakeIncus({
-      endpoint: { project: 'zabaca' },
-      guests: [{ name: 'dev-ws', status: 'Running', ipv4: '10.196.88.9' }],
+      endpoint: { project: 'tenant' },
+      guests: [{ name: 'dev-box', status: 'Running', ipv4: '10.196.88.9' }],
     })
 
-    const result = await applyVm(daemon, declare('dev-ws', { target: { project: 'zabaca' } }))
+    const result = await applyVm(daemon, declare('dev-box', { target: { project: 'tenant' } }))
 
     expect(result.created).toBe(false)
     expect(daemon.commands.filter((c) => c.includes('--all-projects'))).toEqual([])
@@ -1353,7 +1353,7 @@ describe('the apply refuses to create a guest that already exists elsewhere', ()
     // Without this, the refusals above are equally satisfied by a guard that
     // refuses every create. The daemon here holds a guest in another project;
     // it is simply not this one.
-    const daemon = fakeIncus({ elsewhere: [{ name: 'somebody-else', project: 'zabaca' }] })
+    const daemon = fakeIncus({ elsewhere: [{ name: 'somebody-else', project: 'tenant' }] })
 
     const result = await applyVm(daemon, declare('brand-new'))
 
@@ -1380,16 +1380,16 @@ describe('the apply refuses to create a guest that already exists elsewhere', ()
 
 describe('destroy refuses to report a deletion it did not make', () => {
   test('a guest sitting in another project is not silently “already gone”', async () => {
-    const daemon = fakeIncus({ elsewhere: [{ name: 'dev-ws', project: 'zabaca' }] })
+    const daemon = fakeIncus({ elsewhere: [{ name: 'dev-box', project: 'tenant' }] })
 
-    await expect(destroyVm(daemon, declare('dev-ws'))).rejects.toThrow(/Nothing was deleted/)
+    await expect(destroyVm(daemon, declare('dev-box'))).rejects.toThrow(/Nothing was deleted/)
     expect(daemon.mutations).toEqual([])
   })
 
   test('a guest that really is gone everywhere is still a quiet no-op', async () => {
     // The control. destroy has always been idempotent and must stay so, or
     // every teardown of an already-removed instance becomes a failure.
-    const daemon = fakeIncus({ elsewhere: [{ name: 'somebody-else', project: 'zabaca' }] })
+    const daemon = fakeIncus({ elsewhere: [{ name: 'somebody-else', project: 'tenant' }] })
 
     await destroyVm(daemon, declare('long-gone'))
 
@@ -1482,10 +1482,10 @@ describe('a declaration with no target renders what it rendered before, but for 
 //
 // The fake is addressed, so these tests cannot pass by rendering a local
 // command that happened to work: a daemon that answers to `incus --project
-// zabaca` refuses `sudo incus`, and one that answers to `build-host:` refuses a
+// tenant` refuses `sudo incus`, and one that answers to `build-host:` refuses a
 // bare guest name. The two controls at the end are what prove that.
 
-const REMOTE: IncusTarget = { remote: 'build-host', project: 'zabaca' }
+const REMOTE: IncusTarget = { remote: 'build-host', project: 'tenant' }
 
 describe('a declaration that names a target reaches that endpoint instead', () => {
   test('every command of a full create, byte for byte', async () => {
@@ -1505,24 +1505,24 @@ describe('a declaration that names a target reaches that endpoint instead', () =
     )
 
     // Compare against the local list at the top of this file: no `sudo`
-    // anywhere, `--project zabaca` before the subcommand, and every guest name
+    // anywhere, `--project tenant` before the subcommand, and every guest name
     // carrying `build-host:`, including the bare `build-host:` that `incus list`
     // takes positionally.
     expect(daemon.commands).toEqual([
-      'incus --project zabaca list build-host: --format json',
+      'incus --project tenant list build-host: --format json',
       // Projectless, and still remote and still without `sudo`: the project is
       // dropped because incus refuses it beside `--all-projects`, and nothing
       // else about the endpoint changes.
       'incus list build-host: --all-projects --format json',
-      "incus --project zabaca init images:ubuntu/noble/cloud build-host:remote-create --vm -s sessions --config 'limits.cpu=8' --config 'limits.memory=12GiB'",
-      'incus --project zabaca config set build-host:remote-create cloud-init.user-data="$(cat /tmp/zbc-cloud-init-remote-create.yaml)"',
-      'incus --project zabaca config device set build-host:remote-create root size=40GiB',
-      'incus --project zabaca config device add build-host:remote-create tun unix-char path=/dev/net/tun',
-      'incus --project zabaca start build-host:remote-create',
-      'incus --project zabaca exec build-host:remote-create -- true',
-      'incus --project zabaca exec build-host:remote-create -- true',
-      'incus --project zabaca exec build-host:remote-create -- cloud-init status --wait',
-      'incus --project zabaca list build-host: --format json',
+      "incus --project tenant init images:ubuntu/noble/cloud build-host:remote-create --vm -s sessions --config 'limits.cpu=8' --config 'limits.memory=12GiB'",
+      'incus --project tenant config set build-host:remote-create cloud-init.user-data="$(cat /tmp/zbc-cloud-init-remote-create.yaml)"',
+      'incus --project tenant config device set build-host:remote-create root size=40GiB',
+      'incus --project tenant config device add build-host:remote-create tun unix-char path=/dev/net/tun',
+      'incus --project tenant start build-host:remote-create',
+      'incus --project tenant exec build-host:remote-create -- true',
+      'incus --project tenant exec build-host:remote-create -- true',
+      'incus --project tenant exec build-host:remote-create -- cloud-init status --wait',
+      'incus --project tenant list build-host: --format json',
     ])
   })
 
@@ -1582,7 +1582,7 @@ describe('a declaration that names a target reaches that endpoint instead', () =
 
     expect(daemon.guests.has('remote-doomed')).toBe(false)
     expect(daemon.commands).toContain(
-      'incus --project zabaca delete --force build-host:remote-doomed',
+      'incus --project tenant delete --force build-host:remote-doomed',
     )
   })
 
@@ -1612,15 +1612,15 @@ describe('a declaration that names a target reaches that endpoint instead', () =
 
   test('a project without a remote is local, projected, and still needs sudo', async () => {
     // The two halves are independent. `--project` scopes what an endpoint
-    // shows; `sudo` is about which socket is opened. Foundry converging its own
-    // guest inside `zabaca` is this case, and dropping sudo here would make
+    // shows; `sudo` is about which socket is opened. A host converging its own
+    // guest inside `tenant` is this case, and dropping sudo here would make
     // every such apply fail on a socket it may not read.
-    const daemon = fakeIncus({ endpoint: { project: 'zabaca' } })
+    const daemon = fakeIncus({ endpoint: { project: 'tenant' } })
 
-    await applyVm(daemon, declare('projected', { target: { project: 'zabaca' } }))
+    await applyVm(daemon, declare('projected', { target: { project: 'tenant' } }))
 
-    expect(daemon.commands[0]).toBe('sudo incus --project zabaca list --format json')
-    expect(daemon.commands).toContain('sudo incus --project zabaca start projected')
+    expect(daemon.commands[0]).toBe('sudo incus --project tenant list --format json')
+    expect(daemon.commands).toContain('sudo incus --project tenant start projected')
   })
 })
 
@@ -1639,19 +1639,19 @@ describe('the addressed fake would notice: controls for the two tests above', ()
     const daemon = fakeIncus({ endpoint: REMOTE })
 
     await expect(applyVm(daemon, declare('wrong-way-back'))).rejects.toThrow(
-      /answers to `incus --project zabaca`/,
+      /answers to `incus --project tenant`/,
     )
   })
 
   test('a remote daemon refuses a guest named without its scope', async () => {
-    // The silent one. `incus --project zabaca start dev-ws` is well-formed
+    // The silent one. `incus --project tenant start dev-box` is well-formed
     // and acts on the LOCAL daemon, so a call site that applied the invocation
     // and forgot `guestRef` would act on the wrong machine and report success.
     const daemon = fakeIncus({ endpoint: REMOTE, guests: [{ name: 'unqualified' }] })
 
     await withExec(daemon.exec, async () => {
-      expect(() => daemon.exec('incus --project zabaca start unqualified')).toThrow()
-      expect(() => daemon.exec('incus --project zabaca start build-host:unqualified')).not.toThrow()
+      expect(() => daemon.exec('incus --project tenant start unqualified')).toThrow()
+      expect(() => daemon.exec('incus --project tenant start build-host:unqualified')).not.toThrow()
     })
   })
 })

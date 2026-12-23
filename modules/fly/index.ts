@@ -177,7 +177,7 @@ export function machinesConverged(out: string): boolean {
  * default certificate that every client rejects by name.
  *
  * Matching is on the first whitespace-delimited field of each line, never a
- * substring: `git.zabaca.com` appears inside `www.git.zabaca.com`, and a
+ * substring: `git.example.com` appears inside `www.git.example.com`, and a
  * substring test would skip a certificate that was never requested.
  */
 export function certsToRequest(listOutput: string, wanted: string[]): string[] {
@@ -263,7 +263,7 @@ export const flyModule = defineModule({
     localBuild: z.boolean().default(false),
     /**
      * Custom hostnames Fly should hold a TLS certificate for, e.g.
-     * `git.zabaca.com`. Each is requested once and left alone thereafter.
+     * `git.example.com`. Each is requested once and left alone thereafter.
      *
      * The DNS record for the hostname must already point at this app, or Fly
      * has nothing to validate against and the certificate sits pending, so
@@ -325,7 +325,7 @@ export const flyModule = defineModule({
     //
     //    `fly certs add` on a hostname that already has a certificate is an
     //    error, not a no-op, so this lists first and matches whole lines: a
-    //    substring test would see `git.zabaca.com` inside `www.git.zabaca.com`
+    //    substring test would see `git.example.com` inside `www.git.example.com`
     //    and skip a certificate that was never requested.
     if (config.certs.length > 0) {
       const listed = fly(workdir, ['certs', 'list', '-a', appName], env).out

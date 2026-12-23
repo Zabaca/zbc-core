@@ -117,7 +117,7 @@ export type ReadyFn<TConfig, TOutputs> = (
  * The reusable place is not a retry helper; everyone could write that. It is
  * this declaration plus the engine's rule about it: an instance's outputs do
  * not cross an `imports` edge until the probe succeeds. Which is also why the
- * probe is the MODULE's and not the engine's: leeandco measured
+ * probe is the MODULE's and not the engine's: one consumer measured
  * `/tokens/verify` answering 200 while the scope-gated call was still refusing
  * half a second later, so a generic liveness check proves the wrong thing.
  * Readiness has to be probed against the capability the caller will use, and
@@ -303,11 +303,11 @@ export interface BoundAction<TConfig> extends Omit<ActionDeclaration<TConfig>, '
  * it is WHO CONSUMES the credential:
  *
  * - `'each-apply'`: the apply itself consumes it. `cloudflare-token` rolls its
- *   value on every apply and hands it to dependents in the same run; ceo's
+ *   value on every apply and hands it to dependents in the same run; a consumer's
  *   `gcp` mints a fresh service-account key each time. Rotation is free because
  *   nobody outside the run is holding the old one.
  * - `'never'`: someone OUTSIDE the apply holds it, on their own cadence.
- *   leeandco's `cloudflare-access-service-token` creates once, prints once and
+ *   another's `cloudflare-access-service-token` creates once, prints once and
  *   deliberately keeps the value out of `outputs`, because its consumer is an
  *   agent that would be silently broken by a roll. An instance of such a module
  *   may not be `ephemeral`: destroy-then-recreate IS a rotation.

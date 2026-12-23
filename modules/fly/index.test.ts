@@ -123,29 +123,29 @@ describe('resolveFlyValue', () => {
  * certificate; a made-up sample without one would let that bug through.
  */
 const CERTS_LIST = `Host                    Added                    Status
-git.zabaca.com          2026-08-28T22:00:00Z     Ready
-old.zabaca.com          2026-01-02T10:00:00Z     Ready
+git.example.com          2026-08-28T22:00:00Z     Ready
+old.example.com          2026-01-02T10:00:00Z     Ready
 `
 
 describe('certsToRequest', () => {
   test('asks only for hostnames the app does not already have', () => {
-    expect(certsToRequest(CERTS_LIST, ['git.zabaca.com'])).toEqual([])
-    expect(certsToRequest(CERTS_LIST, ['new.zabaca.com'])).toEqual(['new.zabaca.com'])
-    expect(certsToRequest(CERTS_LIST, ['git.zabaca.com', 'new.zabaca.com'])).toEqual([
-      'new.zabaca.com',
+    expect(certsToRequest(CERTS_LIST, ['git.example.com'])).toEqual([])
+    expect(certsToRequest(CERTS_LIST, ['new.example.com'])).toEqual(['new.example.com'])
+    expect(certsToRequest(CERTS_LIST, ['git.example.com', 'new.example.com'])).toEqual([
+      'new.example.com',
     ])
   })
 
   test('an empty list asks for everything', () => {
     // A brand-new app: flyctl prints a header and nothing else.
-    expect(certsToRequest('Host Added Status\n', ['git.zabaca.com'])).toEqual(['git.zabaca.com'])
-    expect(certsToRequest('', ['git.zabaca.com'])).toEqual(['git.zabaca.com'])
+    expect(certsToRequest('Host Added Status\n', ['git.example.com'])).toEqual(['git.example.com'])
+    expect(certsToRequest('', ['git.example.com'])).toEqual(['git.example.com'])
   })
 
   test('a longer hostname containing a listed one is still requested', () => {
     // Substring matching would skip this and leave it without a certificate,
     // which no error anywhere would report.
-    expect(certsToRequest(CERTS_LIST, ['www.git.zabaca.com'])).toEqual(['www.git.zabaca.com'])
+    expect(certsToRequest(CERTS_LIST, ['www.git.example.com'])).toEqual(['www.git.example.com'])
   })
 })
 

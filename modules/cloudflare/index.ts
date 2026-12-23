@@ -80,7 +80,7 @@ function resolveWrangler(workdir: string): { cmd: string; pre: string[] } {
   if (fs.existsSync(local)) return { cmd: local, pre: [] }
   // Fall back to bunx on the NODE runtime. Never pass --bun: wrangler under
   // the bun runtime exits 0 after uploading the version but silently skips the
-  // deploy/trigger step (2026-07-12 lov incident in Zabaca/ceo: three green
+  // deploy/trigger step (2026-07-12 incident in one project: three green
   // applies, zero code deployed).
   return { cmd: 'bunx', pre: ['wrangler'] }
 }

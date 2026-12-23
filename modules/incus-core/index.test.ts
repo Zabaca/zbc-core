@@ -117,28 +117,28 @@ describe('incusCommand', () => {
   test('an incus project is a global flag, and it is orthogonal to where the daemon is', () => {
     // Two independent facts, not one. `sudo` is decided by *remote*, because
     // that is what decides which socket is opened; the project only scopes what
-    // the endpoint shows. Foundry converging its own guest inside `zabaca`
+    // the endpoint shows. A host converging its own guest inside `tenant`
     // would be local-and-projected, and it would still need root.
-    expect(incusCommand({ project: 'zabaca' })).toBe('sudo incus --project zabaca')
-    expect(incusCommand({ remote: 'build-host', project: 'zabaca' })).toBe('incus --project zabaca')
+    expect(incusCommand({ project: 'tenant' })).toBe('sudo incus --project tenant')
+    expect(incusCommand({ remote: 'build-host', project: 'tenant' })).toBe('incus --project tenant')
   })
 })
 
 describe('guestRef', () => {
   test('a guest on the local daemon is named bare', () => {
-    expect(guestRef(undefined, 'dev-ws')).toBe('dev-ws')
-    expect(guestRef({ project: 'zabaca' }, 'dev-ws')).toBe('dev-ws')
+    expect(guestRef(undefined, 'dev-box')).toBe('dev-box')
+    expect(guestRef({ project: 'tenant' }, 'dev-box')).toBe('dev-box')
   })
 
   test('a guest on a remote carries the remote, or the command hits the wrong daemon', () => {
-    // The silent half of the substitution. `incus --project zabaca start
-    // dev-ws` is a valid command that runs against the LOCAL daemon,
+    // The silent half of the substitution. `incus --project tenant start
+    // dev-box` is a valid command that runs against the LOCAL daemon,
     // because an unqualified name means the default remote, so a call site
     // that applied the invocation and forgot the name would act on the wrong
     // machine and report success.
-    expect(guestRef({ remote: 'build-host' }, 'dev-ws')).toBe('build-host:dev-ws')
-    expect(guestRef({ remote: 'build-host', project: 'zabaca' }, 'dev-ws')).toBe(
-      'build-host:dev-ws',
+    expect(guestRef({ remote: 'build-host' }, 'dev-box')).toBe('build-host:dev-box')
+    expect(guestRef({ remote: 'build-host', project: 'tenant' }, 'dev-box')).toBe(
+      'build-host:dev-box',
     )
   })
 

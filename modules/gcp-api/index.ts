@@ -3,7 +3,7 @@
 // the RS256 JWT grant, and unwrapping the error shape every Google API answers
 // with.
 //
-// Extracted for the reason `cloudflare-api` was: ceo and foothill each carry a
+// Extracted for the reason `cloudflare-api` was: two projects each carry a
 // `gcp` module whose first sixty lines are this file, hand-rolled, twice. It is
 // deliberately raw REST rather than `googleapis` or a shelled-out `gcloud`:
 // the grant is twenty lines, an SDK is a hundred megabytes and a second auth

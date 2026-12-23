@@ -13,8 +13,8 @@ import {
  * gcp-service-account: converges one Google service account and hands its
  * dependents a freshly minted key, in memory, for the length of the apply.
  *
- * This is the half of the consumer survey's `gcp` module that generalises. ceo
- * and foothill carry the same 182 lines, one lineage, and that module is two
+ * This is the half of the consumer survey's `gcp` module that generalises. Two
+ * projects carry the same 182 lines, one lineage, and that module is two
  * welded together: a service account, and a Google Calendar provisioned by
  * acting AS the account it just minted. The Calendar half is one application's
  * need and is deliberately not here; a module that wants it imports this one
@@ -36,7 +36,7 @@ import {
  *
  * Unlike the consumers' version this one HAS a `destroy`, which is what lets a
  * preview environment declare `ephemeral: true` and get its own account.
- * foothill's sharpest finding was that a preview apply's key rotation must not
+ * One project's sharpest finding was that a preview apply's key rotation must not
  * invalidate production's credential; the answer is a separate account per
  * environment, and that is now one instance file each, not a convention to
  * rediscover.

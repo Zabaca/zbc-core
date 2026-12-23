@@ -9,7 +9,7 @@ import { defineModule } from '../../src/define-module'
 // remembered.
 //
 // **Why this exists.** `xdg-desktop-portal` and `xdg-desktop-portal-gtk` failed
-// 291 times a day on this box. There is no monitor attached and James never logs
+// 291 times a day on this box. There is no monitor attached and nobody ever logs
 // in, so there is no graphical session: the GTK backend exits `cannot open
 // display`, and the portal then waits out a 90s D-Bus timeout for a backend that
 // cannot arrive. Something asks for a portal, two units fail, and the cycle

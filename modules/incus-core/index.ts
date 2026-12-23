@@ -62,7 +62,7 @@ export const PLAIN_INCUS_NAME = /^[a-z0-9][a-z0-9-]*$/
 export interface IncusTarget {
   /** A configured incus remote, e.g. `build-host`. Absent means the local socket. */
   remote?: string
-  /** An incus project, e.g. `zabaca`. Absent means the endpoint's default. */
+  /** An incus project, e.g. `tenant`. Absent means the endpoint's default. */
   project?: string
 }
 
@@ -89,8 +89,8 @@ export const incusTargetSchema = z.object({
  * this box, where sudo is passwordless, and fail everywhere else.
  *
  * `--project` is decided separately and by `project` alone, because it scopes
- * what an endpoint shows rather than which socket is opened. Foundry converging
- * its own guest inside `zabaca` would be local, projected, and still root.
+ * what an endpoint shows rather than which socket is opened. A host converging
+ * its own guest inside `tenant` would be local, projected, and still root.
  */
 export function incusCommand(target?: IncusTarget): string {
   return [
@@ -106,8 +106,8 @@ export function incusCommand(target?: IncusTarget): string {
  * a remote.
  *
  * The invocation above is not enough on its own, and the gap is silent: an
- * unqualified name means the *default* remote, so `incus --project zabaca start
- * dev-ws` is a well-formed command that acts on the local daemon and
+ * unqualified name means the *default* remote, so `incus --project tenant start
+ * dev-box` is a well-formed command that acts on the local daemon and
  * reports success. Every call site that names a guest goes through here.
  *
  * With an empty name it is the bare scope (`build-host:`), which is the form

@@ -549,8 +549,8 @@ describe('a failure in the undocumented shape', () => {
 describe('rootTokenSecret: which root credential an instance mints from', () => {
   test('a named secret is the Bearer on every call to the API', async () => {
     const { error, calls } = await runApply({
-      config: { rootTokenSecret: 'LEEANDCO_ROOT_TOKEN' },
-      secrets: { LEEANDCO_ROOT_TOKEN: 'client-root-tok' },
+      config: { rootTokenSecret: 'CLIENT_ROOT_TOKEN' },
+      secrets: { CLIENT_ROOT_TOKEN: 'client-root-tok' },
     })
     expect(error).toBeUndefined()
     expect(calls.length).toBeGreaterThan(0)
@@ -558,7 +558,7 @@ describe('rootTokenSecret: which root credential an instance mints from', () => 
   })
   test('naming nothing still mints from CLOUDFLARE_ROOT_TOKEN, with a second root present', async () => {
     const { error, calls } = await runApply({
-      secrets: { LEEANDCO_ROOT_TOKEN: 'client-root-tok' },
+      secrets: { CLIENT_ROOT_TOKEN: 'client-root-tok' },
     })
     expect(error).toBeUndefined()
     expect(calls.length).toBeGreaterThan(0)
@@ -574,10 +574,10 @@ describe('rootTokenSecret: which root credential an instance mints from', () => 
       accountId: 'acct-1',
       tokenName: 'zbc-test-token',
       permissions: ['Workers Scripts Write'],
-      rootTokenSecret: 'LEEANDCO_ROOT_TOKEN',
+      rootTokenSecret: 'CLIENT_ROOT_TOKEN',
     })
     await cloudflareTokenModule.destroy!(config, {
-      secrets: { CLOUDFLARE_ROOT_TOKEN: 'root-tok', LEEANDCO_ROOT_TOKEN: 'client-root-tok' },
+      secrets: { CLOUDFLARE_ROOT_TOKEN: 'root-tok', CLIENT_ROOT_TOKEN: 'client-root-tok' },
       imports: {},
       projectRoot: '/tmp',
     })
@@ -592,7 +592,7 @@ describe('rootTokenSecret: which root credential an instance mints from', () => 
       accountId: 'acct-1',
       tokenName: 'zbc-test-token',
       permissions: ['Workers Scripts Write'],
-      rootTokenSecret: 'LEEANDCO_ROOT_TOKEN',
+      rootTokenSecret: 'CLIENT_ROOT_TOKEN',
     })
     let error: Error | undefined
     try {
@@ -604,7 +604,7 @@ describe('rootTokenSecret: which root credential an instance mints from', () => 
     } catch (e) {
       error = e as Error
     }
-    expect(error?.message).toContain('LEEANDCO_ROOT_TOKEN')
+    expect(error?.message).toContain('CLIENT_ROOT_TOKEN')
     // The default being present must not satisfy the instance, and must not be
     // what the error talks about: that would send someone to the wrong key.
     expect(error?.message).not.toContain('CLOUDFLARE_ROOT_TOKEN')
@@ -614,7 +614,7 @@ describe('rootTokenSecret: which root credential an instance mints from', () => 
 
 // ── readiness: a token that authenticates and cannot yet act ────────────────
 //
-// leeandco, 2026-08-14: a freshly minted token carrying `D1 Read`/`D1 Write`
+// One project, 2026-08-14: a freshly minted token carrying `D1 Read`/`D1 Write`
 // was refused by D1 with error 10000, and accepted about five seconds later.
 // Measured across three trials the next day, `/tokens/verify` answered 200 at
 // 112/111/202 ms while the scope-gated call was still refusing at

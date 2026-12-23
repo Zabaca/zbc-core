@@ -46,7 +46,7 @@ const policy = (over: Partial<AccessPolicy> = {}): AccessPolicy => ({
   id: 'pol-1',
   name: 'allowed people',
   decision: 'allow',
-  include: [{ email: { email: 'james@zabaca.com' } }],
+  include: [{ email: { email: 'sam@example.com' } }],
   ...over,
 })
 
@@ -56,11 +56,11 @@ describe('who a live policy actually admits', () => {
       policyEmails({
         include: [
           { email: { email: 'Zoe@example.com' } },
-          { email: { email: 'james@zabaca.com' } },
-          { email: { email: 'james@zabaca.com' } },
+          { email: { email: 'sam@example.com' } },
+          { email: { email: 'sam@example.com' } },
         ],
       }),
-    ).toEqual(['james@zabaca.com', 'zoe@example.com'])
+    ).toEqual(['sam@example.com', 'zoe@example.com'])
   })
 
   test('a policy admitting anyone by anything else reads back as null', () => {
@@ -70,12 +70,12 @@ describe('who a live policy actually admits', () => {
     // policy differ, so it is rewritten rather than read as a match.
     for (const include of [
       [{ everyone: {} }],
-      [{ email: { email: 'james@zabaca.com' } }, { everyone: {} }],
-      [{ email: { email: 'james@zabaca.com' } }, { email_domain: { domain: 'zabaca.com' } }],
-      [{ email: { email: 'james@zabaca.com' } }, { ip: { ip: '0.0.0.0/0' } }],
+      [{ email: { email: 'sam@example.com' } }, { everyone: {} }],
+      [{ email: { email: 'sam@example.com' } }, { email_domain: { domain: 'example.com' } }],
+      [{ email: { email: 'sam@example.com' } }, { ip: { ip: '0.0.0.0/0' } }],
       [{ login_method: { id: 'x' } }],
       // A rule that names two things is not an email rule, whatever else it says.
-      [{ email: { email: 'james@zabaca.com' }, everyone: {} }],
+      [{ email: { email: 'sam@example.com' }, everyone: {} }],
       [{ email: { email: '' } }],
       [{ email: {} }],
     ]) {
@@ -89,7 +89,7 @@ describe('who a live policy actually admits', () => {
 })
 
 describe('what the next apply does to the policies', () => {
-  const emails = ['chris@example.com', 'james@zabaca.com']
+  const emails = ['alex@example.com', 'sam@example.com']
   const people: DeclaredPolicy = { name: 'allowed people', admits: 'emails', emails }
 
   /** The plan for the people policy, which is what nearly every case is about. */
@@ -110,8 +110,8 @@ describe('what the next apply does to the policies', () => {
     const plan = planFor([
       policy({
         include: [
-          { email: { email: 'James@Zabaca.com' } },
-          { email: { email: 'chris@example.com' } },
+          { email: { email: 'Sam@Example.com' } },
+          { email: { email: 'alex@example.com' } },
         ],
       }),
     ])
@@ -245,7 +245,7 @@ describe('a service token is declared, and everything else still is not', () => 
       [{ any_valid_service_token: {} }],
       [...serviceTokenIncludes(['tok-1']), { any_valid_service_token: {} }],
       [...serviceTokenIncludes(['tok-1']), { everyone: {} }],
-      [...serviceTokenIncludes(['tok-1']), { email: { email: 'james@zabaca.com' } }],
+      [...serviceTokenIncludes(['tok-1']), { email: { email: 'sam@example.com' } }],
       [{ service_token: { token_id: '' } }],
       [{ service_token: {} }],
       [{ service_token: { token_id: 'tok-1' }, everyone: {} }],
@@ -291,7 +291,7 @@ describe('a service token is declared, and everything else still is not', () => 
     // An instance that names no service token wants no way in for one. A live
     // policy admitting one is then undeclared, and undeclared is reported.
     const plan = planPolicies({
-      declared: [{ name: 'allowed people', admits: 'emails', emails: ['james@zabaca.com'] }],
+      declared: [{ name: 'allowed people', admits: 'emails', emails: ['sam@example.com'] }],
       actual: [livePolicy()],
     })
     expect(plan.plans).toHaveLength(1)
@@ -322,15 +322,15 @@ describe('the application is one application, however its domain is written', ()
 describe('what the schema refuses before an apply can run', () => {
   const base = {
     accountId: 'acc',
-    teamDomain: 'zabaca.cloudflareaccess.com',
+    teamDomain: 'example-team.cloudflareaccess.com',
     name: 'Admin',
     domain: 'app.example.com/admin',
-    emails: ['james@zabaca.com'],
+    emails: ['sam@example.com'],
     apiToken: { from: 'token', output: 'tokenValue' },
   }
 
   test('an application that declares no way in at all', () => {
-    // The generalised form of leeandco's "an empty allow list". Emails alone
+    // The generalised form of one consumer's "an empty allow list". Emails alone
     // are no longer the only principal, so the rule is about the UNION: an
     // application with neither a person nor a machine on it is one nobody can
     // reach, and it should be deleted rather than emptied.
@@ -366,9 +366,9 @@ describe('what the schema refuses before an apply can run', () => {
     // A scheme or a path here produces an issuer that matches no assertion ever
     // minted, and an application that refuses everybody for no visible reason.
     for (const teamDomain of [
-      'https://zabaca.cloudflareaccess.com',
-      'zabaca.cloudflareaccess.com/',
-      'zabaca',
+      'https://example-team.cloudflareaccess.com',
+      'example-team.cloudflareaccess.com/',
+      'example-team',
       'example.com',
       '',
     ]) {
@@ -380,12 +380,12 @@ describe('what the schema refuses before an apply can run', () => {
 
     // And the real one is accepted, so the rule is not just "refuse things".
     expect(cloudflareAccessModule.configSchema.parse(base).teamDomain).toBe(
-      'zabaca.cloudflareaccess.com',
+      'example-team.cloudflareaccess.com',
     )
   })
 
   test('teamDomain is OPTIONAL, because a machine-only application has no issuer', () => {
-    // leeandco requires it: its Worker verifies an assertion and derives the
+    // One consumer requires it: its Worker verifies an assertion and derives the
     // issuer from that string. A service-token application verifies nothing and
     // derives nothing, so requiring the field would make consumers write down a
     // value that plays no part, and a value nobody uses is a value nobody
@@ -414,7 +414,7 @@ describe('what the schema refuses before an apply can run', () => {
         domain: 'ws.example.com',
         serviceTokenName: 'edge-worker',
         serviceTokenSecret: 'DOOR_SECRET',
-        orgName: 'Zabaca',
+        orgName: 'Example',
         apiToken: { from: 'token', output: 'tokenValue' },
       }),
     ).toThrow(/teamDomain/)
@@ -441,9 +441,9 @@ describe('what the schema refuses before an apply can run', () => {
   test('addresses are normalized and de-duplicated, so a diff is about people', () => {
     const config = cloudflareAccessModule.configSchema.parse({
       ...base,
-      emails: [' James@Zabaca.com ', 'james@zabaca.com', 'chris@example.com'],
+      emails: [' Sam@Example.com ', 'sam@example.com', 'alex@example.com'],
     })
-    expect(config.emails).toEqual(['chris@example.com', 'james@zabaca.com'])
+    expect(config.emails).toEqual(['alex@example.com', 'sam@example.com'])
   })
 
   test('deletion is off unless somebody turns it on', () => {
@@ -487,13 +487,13 @@ describe('the bodies that get written', () => {
       policyBodyFor({
         name: 'allowed people',
         admits: 'emails',
-        emails: ['james@zabaca.com'],
+        emails: ['sam@example.com'],
         sessionDuration: '24h',
       }),
     ).toEqual({
       name: 'allowed people',
       decision: 'allow',
-      include: [{ email: { email: 'james@zabaca.com' } }],
+      include: [{ email: { email: 'sam@example.com' } }],
       exclude: [],
       require: [],
       session_duration: '24h',
@@ -599,10 +599,10 @@ describe('how people sign in, which is the half the policies cannot supply', () 
 describe('what the schema says about the organisation and its providers', () => {
   const base = {
     accountId: 'acct-1',
-    teamDomain: 'zabaca.cloudflareaccess.com',
+    teamDomain: 'example-team.cloudflareaccess.com',
     name: 'Admin',
     domain: 'app.example.com/admin',
-    emails: ['james@zabaca.com'],
+    emails: ['sam@example.com'],
     apiToken: { from: 'access-token', output: 'tokenValue' },
   }
 
@@ -652,7 +652,7 @@ interface World {
 }
 
 const emptyWorld = (over: Partial<World> = {}): World => ({
-  org: { name: 'Zabaca', auth_domain: 'zabaca.cloudflareaccess.com' },
+  org: { name: 'Example', auth_domain: 'example-team.cloudflareaccess.com' },
   providers: [],
   tokens: [],
   apps: [],
@@ -797,7 +797,7 @@ const apply = (over: Record<string, unknown> = {}, context: unknown = ctx) =>
       apiToken: { from: 'tok', output: 'tokenValue' },
       name: 'Admin',
       domain: 'app.example.com/admin',
-      emails: ['james@zabaca.com'],
+      emails: ['sam@example.com'],
       ...over,
     }) as never,
     context as never,
@@ -809,7 +809,7 @@ const parse = (over: Record<string, unknown> = {}) =>
     apiToken: { from: 'tok', output: 'tokenValue' },
     name: 'Admin',
     domain: 'app.example.com/admin',
-    emails: ['james@zabaca.com'],
+    emails: ['sam@example.com'],
     ...over,
   }) as never
 
@@ -842,7 +842,7 @@ const mint = (over: Record<string, unknown> = {}) => act('mint', over)
  */
 describe('the machine-only shape the vendored module could express', () => {
   const machine = {
-    name: 'cedarpad workspace (ryzen-9)',
+    name: 'example workspace (box)',
     domain: 'ws.cedarpad.com',
     emails: [],
     serviceTokenName: 'cedarpad-edge-worker',
@@ -966,7 +966,7 @@ describe('the machine-only shape the vendored module could express', () => {
 
   test('an application already on the domain is converged, not duplicated', async () => {
     // The two modules being merged here disagreed on the converge identity: the
-    // vendored one found its application by NAME, and leeandco's by DOMAIN. Each
+    // vendored one found its application by NAME, and a consumer's by DOMAIN. Each
     // is right about a different failure: a rename in the file must not orphan
     // the live application, and two applications on one hostname and path is a
     // configuration nobody can reason about. So the domain is tried first and
@@ -1263,9 +1263,9 @@ describe('both shapes at once, which is what makes this one module', () => {
     const world = emptyWorld()
     installFetch(world)
     const both = {
-      teamDomain: 'zabaca.cloudflareaccess.com',
-      emails: ['james@zabaca.com'],
-      serviceTokenName: 'agent-lab-cli',
+      teamDomain: 'example-team.cloudflareaccess.com',
+      emails: ['sam@example.com'],
+      serviceTokenName: 'example-cli',
       serviceTokenSecret: 'DOOR_SECRET',
       serviceTokenPolicyName: 'the CLI',
     }
@@ -1277,7 +1277,7 @@ describe('both shapes at once, which is what makes this one module', () => {
     expect(people).toMatchObject({
       name: 'allowed people',
       decision: 'allow',
-      include: [{ email: { email: 'james@zabaca.com' } }],
+      include: [{ email: { email: 'sam@example.com' } }],
     })
     expect(cli).toMatchObject({
       name: 'the CLI',
@@ -1327,10 +1327,10 @@ describe('the second apply of the people shape changes nothing', () => {
     const world = emptyWorld({ providers: [{ id: 'idp-cf', type: 'cloudflare', name: '' }] })
     installFetch(world)
     const config = {
-      teamDomain: 'zabaca.cloudflareaccess.com',
-      orgName: 'Zabaca',
+      teamDomain: 'example-team.cloudflareaccess.com',
+      orgName: 'Example',
       identityProviders: ['onetimepin'],
-      emails: ['james@zabaca.com'],
+      emails: ['sam@example.com'],
     }
     const first = await apply(config)
     expect(first.changed).toBe(true)
@@ -1350,7 +1350,7 @@ describe('drift on the application is reported, and removed only on request', ()
   const withStranger = async (over: Record<string, unknown> = {}) => {
     const world = emptyWorld()
     installFetch(world)
-    await apply({ emails: ['james@zabaca.com'] })
+    await apply({ emails: ['sam@example.com'] })
     world.policies.push({
       id: 'pol-sneaky',
       appId: world.apps[0]!.id,
@@ -1358,7 +1358,7 @@ describe('drift on the application is reported, and removed only on request', ()
       decision: 'allow',
       include: [{ everyone: {} }],
     })
-    const out = await apply({ emails: ['james@zabaca.com'], ...over })
+    const out = await apply({ emails: ['sam@example.com'], ...over })
     return { world, out }
   }
 
@@ -1385,17 +1385,20 @@ describe('the organisation: `name` is converged, `auth_domain` never is', () => 
     const world = emptyWorld({
       org: {
         name: 'plain-brook-fb33.cloudflareaccess.com',
-        auth_domain: 'zabaca.cloudflareaccess.com',
+        auth_domain: 'example-team.cloudflareaccess.com',
       },
     })
     installFetch(world)
-    const out = await apply({ teamDomain: 'zabaca.cloudflareaccess.com', orgName: 'Zabaca Inc' })
+    const out = await apply({
+      teamDomain: 'example-team.cloudflareaccess.com',
+      orgName: 'Example Inc',
+    })
 
     const put = world.calls.find(
       (c) => c.method === 'PUT' && c.url.includes('/access/organizations'),
     )
     expect(put).toBeDefined()
-    expect(out.orgName).toBe('Zabaca Inc')
+    expect(out.orgName).toBe('Example Inc')
     expect(out.changed).toBe(true)
   })
 
@@ -1408,17 +1411,20 @@ describe('the organisation: `name` is converged, `auth_domain` never is', () => 
     const world = emptyWorld({
       org: {
         name: 'plain-brook-fb33.cloudflareaccess.com',
-        auth_domain: 'zabaca.cloudflareaccess.com',
+        auth_domain: 'example-team.cloudflareaccess.com',
       },
     })
     installFetch(world)
-    await apply({ teamDomain: 'zabaca.cloudflareaccess.com', orgName: 'Zabaca Inc' })
+    await apply({ teamDomain: 'example-team.cloudflareaccess.com', orgName: 'Example Inc' })
 
     const put = world.calls.find(
       (c) => c.method === 'PUT' && c.url.includes('/access/organizations'),
     )
-    expect(put!.body).toEqual({ name: 'Zabaca Inc', auth_domain: 'zabaca.cloudflareaccess.com' })
-    expect(world.org.auth_domain).toBe('zabaca.cloudflareaccess.com')
+    expect(put!.body).toEqual({
+      name: 'Example Inc',
+      auth_domain: 'example-team.cloudflareaccess.com',
+    })
+    expect(world.org.auth_domain).toBe('example-team.cloudflareaccess.com')
   })
 
   test('the echoed value comes from the ACCOUNT, not from the file', async () => {
@@ -1426,13 +1432,17 @@ describe('the organisation: `name` is converged, `auth_domain` never is', () => 
     // must be the account's. A file that disagrees is refused above rather than
     // applied, so the only way to observe the difference is a live value that
     // differs in case, which the compare normalizes and the write must not.
-    const world = emptyWorld({ org: { name: 'old', auth_domain: 'ZABACA.cloudflareaccess.com' } })
+    const world = emptyWorld({
+      org: { name: 'old', auth_domain: 'EXAMPLE-TEAM.cloudflareaccess.com' },
+    })
     installFetch(world)
-    await apply({ teamDomain: 'zabaca.cloudflareaccess.com', orgName: 'Zabaca Inc' })
+    await apply({ teamDomain: 'example-team.cloudflareaccess.com', orgName: 'Example Inc' })
     const put = world.calls.find(
       (c) => c.method === 'PUT' && c.url.includes('/access/organizations'),
     )
-    expect((put!.body as { auth_domain: string }).auth_domain).toBe('ZABACA.cloudflareaccess.com')
+    expect((put!.body as { auth_domain: string }).auth_domain).toBe(
+      'EXAMPLE-TEAM.cloudflareaccess.com',
+    )
   })
 
   test('an organisation with no auth_domain is never renamed, because that would invent one', async () => {
@@ -1440,7 +1450,7 @@ describe('the organisation: `name` is converged, `auth_domain` never is', () => 
     installFetch(world)
     let error: Error | undefined
     try {
-      await apply({ teamDomain: 'zabaca.cloudflareaccess.com', orgName: 'Zabaca Inc' })
+      await apply({ teamDomain: 'example-team.cloudflareaccess.com', orgName: 'Example Inc' })
     } catch (e) {
       error = e as Error
     }
@@ -1452,10 +1462,10 @@ describe('the organisation: `name` is converged, `auth_domain` never is', () => 
 
   test('a name that already matches is not written at all', async () => {
     const world = emptyWorld({
-      org: { name: 'Zabaca Inc', auth_domain: 'zabaca.cloudflareaccess.com' },
+      org: { name: 'Example Inc', auth_domain: 'example-team.cloudflareaccess.com' },
     })
     installFetch(world)
-    await apply({ teamDomain: 'zabaca.cloudflareaccess.com', orgName: 'Zabaca Inc' })
+    await apply({ teamDomain: 'example-team.cloudflareaccess.com', orgName: 'Example Inc' })
     expect(
       world.calls.some((c) => c.method === 'PUT' && c.url.includes('/access/organizations')),
     ).toBe(false)
@@ -1468,21 +1478,21 @@ describe('the organisation: `name` is converged, `auth_domain` never is', () => 
     const world = emptyWorld({
       org: {
         name: 'plain-brook-fb33.cloudflareaccess.com',
-        auth_domain: 'zabaca.cloudflareaccess.com',
+        auth_domain: 'example-team.cloudflareaccess.com',
       },
-      renameMovesAuthDomain: 'zabaca-inc.cloudflareaccess.com',
+      renameMovesAuthDomain: 'example-inc.cloudflareaccess.com',
     })
     installFetch(world)
 
     let error: Error | undefined
     try {
-      await apply({ teamDomain: 'zabaca.cloudflareaccess.com', orgName: 'Zabaca Inc' })
+      await apply({ teamDomain: 'example-team.cloudflareaccess.com', orgName: 'Example Inc' })
     } catch (e) {
       error = e as Error
     }
     expect(error).toBeDefined()
     expect(error!.message).toContain('refusing to apply')
-    expect(error!.message).toContain('zabaca-inc.cloudflareaccess.com')
+    expect(error!.message).toContain('example-inc.cloudflareaccess.com')
   })
 
   test('a team domain that disagrees still refuses before anything is written', async () => {
@@ -1492,7 +1502,7 @@ describe('the organisation: `name` is converged, `auth_domain` never is', () => 
     installFetch(world)
     let error: Error | undefined
     try {
-      await apply({ teamDomain: 'zabaca.cloudflareaccess.com', orgName: 'Zabaca Inc' })
+      await apply({ teamDomain: 'example-team.cloudflareaccess.com', orgName: 'Example Inc' })
     } catch (e) {
       error = e as Error
     }
@@ -1509,7 +1519,7 @@ describe('the organisation: `name` is converged, `auth_domain` never is', () => 
     installFetch(world)
     let error: Error | undefined
     try {
-      await apply({ teamDomain: 'zabaca.cloudflareaccess.com', orgName: 'Zabaca Inc' })
+      await apply({ teamDomain: 'example-team.cloudflareaccess.com', orgName: 'Example Inc' })
     } catch (e) {
       error = e as Error
     }
@@ -1520,7 +1530,7 @@ describe('the organisation: `name` is converged, `auth_domain` never is', () => 
   test('an instance declaring no orgName still only warns, so the guard stays optional', async () => {
     const world = emptyWorld({ orgUnreadable: true })
     installFetch(world)
-    const out = await apply({ teamDomain: 'zabaca.cloudflareaccess.com' })
+    const out = await apply({ teamDomain: 'example-team.cloudflareaccess.com' })
     expect(out.orgName).toBe('')
   })
 })
@@ -1530,7 +1540,7 @@ describe('identity providers, converged against a live organisation', () => {
     const world = emptyWorld({ providers: [{ id: 'idp-cf', type: 'cloudflare', name: '' }] })
     installFetch(world)
     const out = await apply({
-      teamDomain: 'zabaca.cloudflareaccess.com',
+      teamDomain: 'example-team.cloudflareaccess.com',
       identityProviders: ['onetimepin'],
     })
 
@@ -1549,7 +1559,7 @@ describe('identity providers, converged against a live organisation', () => {
     const world = emptyWorld({ providers: [{ id: 'idp-otp', type: 'onetimepin', name: '' }] })
     installFetch(world)
     const config = {
-      teamDomain: 'zabaca.cloudflareaccess.com',
+      teamDomain: 'example-team.cloudflareaccess.com',
       identityProviders: ['onetimepin'],
     }
     await apply(config)
@@ -1589,7 +1599,10 @@ describe('identity providers, converged against a live organisation', () => {
 
     let error: Error | undefined
     try {
-      await apply({ teamDomain: 'zabaca.cloudflareaccess.com', identityProviders: ['onetimepin'] })
+      await apply({
+        teamDomain: 'example-team.cloudflareaccess.com',
+        identityProviders: ['onetimepin'],
+      })
     } catch (e) {
       error = e as Error
     }
@@ -1611,7 +1624,7 @@ describe('identity providers, converged against a live organisation', () => {
  * paths it does not: a delete added behind a new flag, in a branch no fixture
  * reaches, or in a cleanup limb. A source scan is a blunt instrument and is
  * worth it here because the failure is account-wide and silent, and because
- * this property could NOT be confirmed against the live Zabaca organisation:
+ * this property could NOT be confirmed against the live organisation:
  * the only Cloudflare credential at rest holds "Account API Tokens Write" and
  * nothing else, and a list endpoint answers a scopeless token with `[]` rather
  * than a 403, so a read there proves nothing.
@@ -1697,7 +1710,7 @@ describe('the summary line an apply actually prints', () => {
     })
     installFetch(world)
     capture()
-    await apply({ emails: ['james@zabaca.com'] })
+    await apply({ emails: ['sam@example.com'] })
     console.log = realLog
 
     const line = printed.find((l) => l.includes('sign in with'))
@@ -1711,7 +1724,7 @@ describe('the summary line an apply actually prints', () => {
     const world = emptyWorld({ providers: [] })
     installFetch(world)
     capture()
-    await apply({ emails: ['james@zabaca.com'] })
+    await apply({ emails: ['sam@example.com'] })
     console.log = realLog
 
     expect(printed.find((l) => l.includes('sign in with'))).toContain('nobody can sign in')
@@ -1720,9 +1733,9 @@ describe('the summary line an apply actually prints', () => {
   test('the apply names the fields it changed, rather than a bare "changed"', async () => {
     const world = emptyWorld()
     installFetch(world)
-    await apply({ emails: ['james@zabaca.com'], appLauncherVisible: true })
+    await apply({ emails: ['sam@example.com'], appLauncherVisible: true })
     capture()
-    const out = await apply({ emails: ['james@zabaca.com'], appLauncherVisible: false })
+    const out = await apply({ emails: ['sam@example.com'], appLauncherVisible: false })
     console.log = realLog
 
     expect(out.changed).toBe(true)
@@ -1802,7 +1815,7 @@ describe('app_launcher_visible defaults to what omitting it has always meant', (
     accountId: 'acc',
     name: 'Admin',
     domain: 'app.example.com',
-    emails: ['james@zabaca.com'],
+    emails: ['sam@example.com'],
     apiToken: { from: 'token', output: 'tokenValue' },
   }
 
@@ -1832,7 +1845,7 @@ describe('the measured 403, the whole way through apply', () => {
       const url = typeof input === 'string' ? input : input.toString()
       const method = init?.method ?? 'GET'
       if (url.includes('/access/organizations')) {
-        return ok({ auth_domain: 'zabaca.cloudflareaccess.com', name: 'Zabaca' })
+        return ok({ auth_domain: 'example-team.cloudflareaccess.com', name: 'Example' })
       }
       if (method === 'GET' && url.includes('/access/apps')) return ok([])
       if (method === 'POST' && url.includes('/access/apps')) {
@@ -1851,7 +1864,7 @@ describe('the measured 403, the whole way through apply', () => {
 
     let error: Error | undefined
     try {
-      await apply({ teamDomain: 'zabaca.cloudflareaccess.com' })
+      await apply({ teamDomain: 'example-team.cloudflareaccess.com' })
     } catch (e) {
       error = e as Error
     }
