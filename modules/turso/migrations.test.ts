@@ -1,4 +1,13 @@
-import { afterAll, afterEach, beforeEach, describe, expect, mock, test } from 'bun:test'
+import {
+  afterAll,
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  mock,
+  setDefaultTimeout,
+  test,
+} from 'bun:test'
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import * as fs from 'node:fs'
@@ -6,6 +15,9 @@ import * as os from 'node:os'
 import { join } from 'node:path'
 import { createTestContext } from '../../src/testing'
 import { tursoModule } from './index'
+
+// Each test runs git several times: seconds on a loaded machine.
+setDefaultTimeout(30_000)
 
 /**
  * `migrationsDir`: the ledger read back, and `requireMerged`. The Turso API is
@@ -202,10 +214,48 @@ describe.skipIf(!installed)('the ledger read back', () => {
     expect((await apply())?.message).toContain('did not run: 0002_c (when 900)')
   })
 
-  test('a file edited after it ran has run: its date is what the ledger holds', async () => {
+  /** The `changed` warnings an apply prints; it has to pass. */
+  const changed = async () =>
+    (await said(async () => expect(await apply()).toBeUndefined()))
+      .split('\n')
+      .filter((line) => line.includes('its SQL does not match what the ledger recorded'))
+      .map((line) => /: (\S+): its SQL/.exec(line)![1])
+
+  test('a file edited after it ran counts as run, and is said', async () => {
     folder([['0000_a', 100]])
     ledger = [{ hash: 'as it was', created_at: 100 }]
-    expect(await apply()).toBeUndefined()
+    expect(await changed()).toEqual(['0000_a'])
+  })
+
+  test('a new migration with the date of a row whose entry is gone is said', async () => {
+    folder([
+      ['0000_a', 100],
+      ['0001_new', 200],
+    ])
+    ledger = [ledgerRow('0000_a', 100), ledgerRow('removed', 200)]
+    expect(await changed()).toEqual(['0001_new'])
+  })
+
+  test('a squash given the last recorded date, with more SQL in it, is said', async () => {
+    folder([['0000_squash', 200]])
+    ledger = [ledgerRow('0000_a', 100), ledgerRow('0001_b', 200)]
+    expect(await changed()).toEqual(['0000_squash'])
+  })
+
+  test('line endings alone are not other SQL, whichever side has CRLF', async () => {
+    folder([['0000_a', 100]])
+    const file = join(root, 'drizzle', '0000_a.sql')
+    const crlf = sqlOf('0000_a').replace(/\n/g, '\r\n')
+    // Ran from a checkout with LF, applied from one with CRLF.
+    fs.writeFileSync(file, crlf)
+    ledger = [ledgerRow('0000_a', 100)]
+    expect(await changed()).toEqual([])
+    // And the other way round, re-dated as well: the hash is all there is to match on.
+    fs.writeFileSync(file, sqlOf('0000_a'))
+    ledger = [{ hash: createHash('sha256').update(crlf).digest('hex'), created_at: 900 }]
+    const output = await said(async () => expect(await apply()).toBeUndefined())
+    expect(output).toContain('counted as run because its SQL is the same')
+    expect(output).not.toContain('is not what ran')
   })
 
   test('a .sql file the journal does not name is said', async () => {

@@ -32,6 +32,8 @@ export const requireMergedSchema = z
 export interface MainFolder {
   /** `origin/main (1a2b3c4)`. */
   ref: string
+  /** The branch's own name, `main`. */
+  branch: string
   /** Every file that branch holds in the folder, by its path in it. */
   files: string[]
   /** That branch's text of one; undefined when it has none. */
@@ -111,7 +113,7 @@ function remoteOf(top: string): string {
 }
 
 /** The main branch's newest commit, fetched if this checkout does not hold it. */
-function mainCommit(top: string, branch?: string): { name: string; commit: string } {
+function mainCommit(top: string, branch?: string): { label: string; name: string; commit: string } {
   const remote = remoteOf(top)
   const listed = askRemote(top, [
     'ls-remote',
@@ -130,7 +132,7 @@ function mainCommit(top: string, branch?: string): { name: string; commit: strin
   const label = `${remote}/${name}`
   try {
     git(top, ['cat-file', '-e', `${sha}^{commit}`])
-    return { name: label, commit: sha }
+    return { label, name, commit: sha }
   } catch {
     // Not here yet. Fetched into a ref of our own, removed at once, so that
     // nothing of the checkout's moves: `--refmap=` keeps git from updating
@@ -148,7 +150,7 @@ function mainCommit(top: string, branch?: string): { name: string; commit: strin
       `+refs/heads/${name}:${ref}`,
     ])
     try {
-      return { name: label, commit: git(top, ['rev-parse', ref]).trim() }
+      return { label, name, commit: git(top, ['rev-parse', ref]).trim() }
     } finally {
       git(top, ['update-ref', '-d', ref])
     }
@@ -172,7 +174,7 @@ export function guardMerged(opts: GuardMergedOptions): MainFolder | undefined {
   if (setting === undefined) {
     console.log(
       `  ${label}: requireMerged is unset, so migrations run whether or not they are merged. ` +
-        'requireMerged: true lets only what is on the main branch reach this database; false (a preview) silences this line.',
+        'requireMerged: true lets only migrations that are on the main branch reach this database; false (a preview) silences this line.',
     )
   }
   if (!setting) return undefined
@@ -189,10 +191,11 @@ export function guardMerged(opts: GuardMergedOptions): MainFolder | undefined {
       throw new Error(`${dir} is outside this repository (${top})`)
     }
     const prefix = inRepo === '' ? '' : `${inRepo}/`
-    const { name, commit } = mainCommit(
-      top,
-      typeof setting === 'object' ? setting.branch : undefined,
-    )
+    const {
+      label: remoteBranch,
+      name,
+      commit,
+    } = mainCommit(top, typeof setting === 'object' ? setting.branch : undefined)
     const listed = git(top, ['ls-tree', '-r', '-z', commit, ...(prefix ? ['--', prefix] : [])])
     for (const entry of listed.split('\0')) {
       const found = /^\d+ blob ([0-9a-f]+)\t([\s\S]+)$/.exec(entry)
@@ -206,7 +209,8 @@ export function guardMerged(opts: GuardMergedOptions): MainFolder | undefined {
       present.forEach((file, i) => local.set(file, ids[i]!))
     }
     main = {
-      ref: `${name} (${commit.slice(0, 7)})`,
+      ref: `${remoteBranch} (${commit.slice(0, 7)})`,
+      branch: name,
       files: [...onMain.keys()],
       read: (file) => {
         const id = onMain.get(file)
@@ -214,9 +218,10 @@ export function guardMerged(opts: GuardMergedOptions): MainFolder | undefined {
       },
     }
   } catch (err) {
+    const wanted = typeof setting === 'object' ? `the branch ${setting.branch}` : 'the main branch'
     throw new Error(
-      `${label}: not migrating, and nothing was touched: requireMerged is on, and the main ` +
-        `branch could not be read. ${(err as Error).message}`,
+      `${label}: not migrating, and nothing was touched: requireMerged is on, and ${wanted} ` +
+        `could not be read. ${(err as Error).message}`,
       { cause: err },
     )
   }
@@ -253,7 +258,7 @@ export function guardMerged(opts: GuardMergedOptions): MainFolder | undefined {
       `${label}: not migrating, and nothing was touched: requireMerged is on, and these files ` +
         `in ${dir} are not what ${main.ref} holds:\n` +
         refused.map((r) => `  ${r.file} (${r.why})`).join('\n') +
-        '\nMerge them: commit, merge into the main branch, push, and apply again. If that branch ' +
+        `\nMerge them: commit, merge into ${main.branch}, push, and apply again. If that branch ` +
         'already has them, bring this checkout up to date instead.\n' +
         `Running them unmerged on database "${opts.database}" is a person's decision: an agent ` +
         `asks its user first. For one run, ${ALLOW_UNMERGED} takes:\n` +

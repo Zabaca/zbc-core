@@ -122,24 +122,44 @@ const runsAs = (entry: JournalEntry) => JSON.stringify([entry.tag, entry.when, e
 /** What drizzle records of a file it ran, beside the entry's `when`. */
 const sqlHash = (sql: string) => createHash('sha256').update(sql).digest('hex')
 
+/**
+ * The hashes one SQL text can have been recorded under: drizzle hashes the
+ * bytes, and a checkout may end its lines either way.
+ */
+function sqlHashes(sql: string): Set<string> {
+  const lf = sql.replace(/\r\n/g, '\n')
+  return new Set([sql, lf, lf.replace(/\n/g, '\r\n')].map(sqlHash))
+}
+
 interface LedgerRow {
   hash: string
   at: number
 }
 
+/** A journal entry with its file's hash as it reads here, and every hash that is the same SQL. */
+type FiledEntry = JournalEntry & { hash: string; hashes: Set<string> }
+
 /**
  * Which row of drizzle's ledger records which journal entry. A row is the
  * entry's own when its `hash` (the file) and `created_at` (the entry's `when`)
- * both are. One that has only the hash was re-dated after it ran, and one that
- * has only the date had its file edited: both ran. Matched in that order, so a
- * row goes to the entry that has most of it.
+ * both are, and one that has only the hash was re-dated after it ran.
+ *
+ * One that has only the date ran OTHER SQL. It still counts as run, because
+ * drizzle will not run the file (its date is not later than the row's) and an
+ * edit to a migration that ran looks like this. So do a new migration given the
+ * date of a row whose entry is gone, and a squash dated at the last one it
+ * replaces: the ledger holds a hash and a date, which cannot tell the three
+ * apart, and a squash dated that way is how one is meant to be recorded. So
+ * each is warned about, and none fails the apply.
+ *
+ * Matched in that order, so a row goes to the entry that has most of it.
  */
-function compareLedger(entries: Array<JournalEntry & { hash: string }>, rows: LedgerRow[]) {
+function compareLedger(entries: FiledEntry[], rows: LedgerRow[]) {
   const unmatched = [...rows]
-  const ranAs = new Map<JournalEntry, LedgerRow>()
-  const same: Array<(e: JournalEntry & { hash: string }, r: LedgerRow) => boolean> = [
-    (e, r) => r.hash === e.hash && r.at === e.when,
-    (e, r) => r.hash === e.hash,
+  const ranAs = new Map<FiledEntry, LedgerRow>()
+  const same: Array<(e: FiledEntry, r: LedgerRow) => boolean> = [
+    (e, r) => e.hashes.has(r.hash) && r.at === e.when,
+    (e, r) => e.hashes.has(r.hash),
     (e, r) => r.at === e.when,
   ]
   for (const matches of same) {
@@ -155,6 +175,10 @@ function compareLedger(entries: Array<JournalEntry & { hash: string }>, rows: Le
       const row = ranAs.get(entry)
       return row && row.at !== entry.when ? [{ entry, row }] : []
     }),
+    changed: entries.filter((entry) => {
+      const row = ranAs.get(entry)
+      return row !== undefined && !entry.hashes.has(row.hash)
+    }),
     orphans: unmatched,
   }
 }
@@ -169,10 +193,10 @@ async function proveApplied(
   folder: string,
   opts: { label: string; dir: string; main: MainFolder | undefined },
 ): Promise<void> {
-  const entries = readJournal(folder).map((entry) => ({
-    ...entry,
-    hash: sqlHash(fs.readFileSync(path.join(folder, `${entry.tag}.sql`), 'utf8')),
-  }))
+  const entries = readJournal(folder).map((entry) => {
+    const sql = fs.readFileSync(path.join(folder, `${entry.tag}.sql`), 'utf8')
+    return { ...entry, hash: sqlHash(sql), hashes: sqlHashes(sql) }
+  })
   let rows: LedgerRow[]
   try {
     const read = await client.execute('SELECT hash, created_at FROM __drizzle_migrations')
@@ -184,7 +208,7 @@ async function proveApplied(
       { cause: err },
     )
   }
-  const { pending, redated, orphans } = compareLedger(entries, rows)
+  const { pending, redated, changed, orphans } = compareLedger(entries, rows)
 
   const unlisted = fs
     .readdirSync(folder)
@@ -205,6 +229,14 @@ async function proveApplied(
     )
   }
 
+  for (const entry of changed) {
+    console.warn(
+      `  ⚠ ${opts.label}: ${entry.tag}: its SQL does not match what the ledger recorded. The ledger has ` +
+        `another hash under its date (${entry.when}), so it counts as run and nothing in the file runs ` +
+        'here. If any of it still has to, put that in a new migration.',
+    )
+  }
+
   if (orphans.length > 0) {
     console.warn(
       `  ⚠ ${opts.label}: the ledger lists ${orphans.length} migration(s) with no entry in ` +
@@ -220,8 +252,8 @@ async function proveApplied(
   const behind = (mainJournal === undefined ? [] : journalEntries(mainJournal)).filter((entry) => {
     if (entries.some((e) => e.tag === entry.tag)) return false
     const sql = main!.read(`${entry.tag}.sql`)
-    const hash = sql === undefined ? undefined : sqlHash(sql)
-    return !rows.some((row) => row.at === entry.when || row.hash === hash)
+    const hashes = sql === undefined ? undefined : sqlHashes(sql)
+    return !rows.some((row) => row.at === entry.when || hashes?.has(row.hash))
   })
   if (behind.length > 0) {
     console.warn(

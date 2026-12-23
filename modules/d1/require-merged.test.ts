@@ -1,10 +1,13 @@
-import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, setDefaultTimeout, test } from 'bun:test'
 import { spawnSync } from 'node:child_process'
 import * as fs from 'node:fs'
 import * as os from 'node:os'
 import { join } from 'node:path'
 import { createTestContext } from '../../src/testing'
 import { d1Module } from './index'
+
+// Each test runs git several times: seconds on a loaded machine.
+setDefaultTimeout(30_000)
 
 /**
  * `requireMerged`, against real git repositories in temporary folders: a bare
@@ -256,6 +259,16 @@ describe('requireMerged on a laptop', () => {
     git(laptop, 'push', '-q', 'origin', 'main:release')
     expectRefused(await apply(laptop), '0002_next.sql')
     expect(await apply(laptop, { requireMerged: { branch: 'release' } })).toBeUndefined()
+
+    // A refusal under it says where to merge: that branch, not main.
+    calls = []
+    fs.rmSync(process.env.STUB_LEDGER!)
+    write(laptop, 'db/migrations/0003_later.sql', 'DROP TABLE a;\n')
+    const error = await apply(laptop, { requireMerged: { branch: 'release' } })
+    expectRefused(error, '0003_later.sql (not on that branch)')
+    expect(error?.message).toContain('Merge them: commit, merge into release, push')
+    const unread = await apply(laptop, { requireMerged: { branch: 'nowhere' } })
+    expect(unread?.message).toContain('the branch nowhere could not be read')
   })
 
   test('a repository with no remote, or a folder that is no repository, is refused', async () => {
@@ -282,7 +295,7 @@ describe('requireMerged on a laptop', () => {
     write(laptop, NEXT, 'CREATE TABLE b (id TEXT);\n')
     const output = await said(async () => expect(await apply(laptop, {})).toBeUndefined())
     expect(output.split('\n').filter((line) => line.includes('requireMerged'))).toEqual([
-      '  d1 "app-prod": requireMerged is unset, so migrations run whether or not they are merged. requireMerged: true lets only what is on the main branch reach this database; false (a preview) silences this line.',
+      '  d1 "app-prod": requireMerged is unset, so migrations run whether or not they are merged. requireMerged: true lets only migrations that are on the main branch reach this database; false (a preview) silences this line.',
     ])
     expect(ran()).toBe(true)
   })
