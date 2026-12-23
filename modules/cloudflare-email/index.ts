@@ -144,22 +144,20 @@ const isCatchAll = (rule: RoutingRule): boolean =>
 const addressOf = (rule: RoutingRule): string | undefined =>
   rule.matchers?.find((matcher) => matcher.type === 'literal')?.value
 
-/** Every routing rule in the zone; the catch-all is one of them. */
-async function listRules(token: string, zoneId: string, OPTS: CfOptions): Promise<RoutingRule[]> {
-  const rules: RoutingRule[] = []
+/** Every entry of a list Cloudflare pages; 50 is the most these two give at once. */
+async function listAll<T>(token: string, path: string, OPTS: CfOptions): Promise<T[]> {
+  const all: T[] = []
   for (let page = 1; page <= 100; page++) {
-    const batch = await cf<RoutingRule[]>(
-      token,
-      'GET',
-      `/zones/${zoneId}/email/routing/rules?per_page=50&page=${page}`,
-      undefined,
-      OPTS,
-    )
-    rules.push(...batch)
-    if (batch.length < 50) return rules
+    const batch = await cf<T[]>(token, 'GET', `${path}?per_page=50&page=${page}`, undefined, OPTS)
+    all.push(...batch)
+    if (batch.length < 50) return all
   }
   throw new Error('the listing did not end after 100 pages')
 }
+
+/** Every routing rule in the zone; the catch-all is one of them. */
+const listRules = (token: string, zoneId: string, OPTS: CfOptions): Promise<RoutingRule[]> =>
+  listAll(token, `/zones/${zoneId}/email/routing/rules`, OPTS)
 
 /**
  * What in the zone still uses routing, each by name: every enabled rule and an
@@ -193,6 +191,9 @@ async function routingUsers(
   return users
 }
 
+/** A mail server of Email Routing's own. */
+const ROUTING_MX = /\.mx\.cloudflare\.net\b/
+
 /**
  * Say which of Email Routing's DNS records are still on the domain after a
  * destroy. Disabling routing takes the zone's own; whether it takes the ones
@@ -214,7 +215,7 @@ async function reportRoutingDns(
       undefined,
       OPTS,
     )
-    const left = records.filter((record) => /\.mx\.cloudflare\.net\b/.test(record.content))
+    const left = records.filter((record) => ROUTING_MX.test(record.content))
     if (left.length === 0) return
     console.log(
       turnedOff
@@ -264,14 +265,18 @@ async function findSendingDomain(
   return subdomains.find((s) => s.name === domain)
 }
 
-async function routingIsOn(token: string, zoneId: string, OPTS: CfOptions): Promise<boolean> {
-  const settings = await cf<{ enabled?: boolean; status?: string }>(
+/** The zone's Email Routing settings; `status` is `ready` when all is well. */
+const readRoutingSettings = (token: string, zoneId: string, OPTS: CfOptions) =>
+  cf<{ enabled?: boolean; status?: string }>(
     token,
     'GET',
     `/zones/${zoneId}/email/routing`,
     undefined,
     OPTS,
   )
+
+async function routingIsOn(token: string, zoneId: string, OPTS: CfOptions): Promise<boolean> {
+  const settings = await readRoutingSettings(token, zoneId, OPTS)
   return settings.enabled === true || settings.status === 'ready'
 }
 
@@ -288,16 +293,20 @@ interface RoutingDnsAnswer {
   errors: Array<{ code?: unknown; missing?: Record<string, unknown> }> | undefined
 }
 
+const isObjectList = (list: unknown): list is any[] =>
+  Array.isArray(list) && list.every((entry) => !!entry && typeof entry === 'object')
+
 /**
  * Read either shape of that answer. A plain array is the records; the zone's
  * apex answers so. A subdomain answers `{ errors, records }`, where `records`
  * is what it SHOULD have, there or not, and `errors` names each one it lacks
  * (`{ code: 'mx.missing', missing: record }`; `null` when it lacks none).
+ * A record or an error that is not an object is a shape this does not read.
  */
 function readRoutingDns(answer: unknown): RoutingDnsAnswer | undefined {
-  if (Array.isArray(answer)) return { records: answer, errors: undefined }
+  if (isObjectList(answer)) return { records: answer, errors: undefined }
   const { records, errors } = (answer ?? {}) as { records?: unknown; errors?: unknown }
-  if (!Array.isArray(records) || (errors !== null && !Array.isArray(errors))) return undefined
+  if (!isObjectList(records) || (errors !== null && !isObjectList(errors))) return undefined
   return { records, errors: errors ?? [] }
 }
 
@@ -310,9 +319,15 @@ function judgeSubdomainRouting(answer: unknown): SubdomainRouting {
   const read = readRoutingDns(answer)
   if (!read) return unreadRouting('is in a shape this does not read')
 
-  const hasMx = read.records.some((r) => r.type === 'MX')
-  // A plain array says nothing of what is missing: an MX in it is taken as before.
-  if (read.errors === undefined) return hasMx ? { state: 'there' } : { state: 'missing', codes: [] }
+  const mx = read.records.filter((r) => r.type === 'MX')
+  const hasMx = mx.length > 0
+  // A plain array says nothing of what is missing: its MX records are all there is to go by.
+  if (read.errors === undefined) {
+    if (!hasMx) return { state: 'missing', codes: [] }
+    return mx.every((r) => ROUTING_MX.test(String(r.content)))
+      ? { state: 'there' }
+      : unreadRouting('lists an MX record that is not Email Routing’s')
+  }
 
   if (read.errors.length === 0)
     return hasMx ? { state: 'there' } : unreadRouting('names no MX record')
@@ -352,11 +367,9 @@ async function findDestination(
   email: string,
   OPTS: CfOptions,
 ): Promise<{ email: string; verified?: string | null } | undefined> {
-  const addresses = await cf<Array<{ email: string; verified?: string | null }>>(
+  const addresses = await listAll<{ email: string; verified?: string | null }>(
     token,
-    'GET',
-    `/accounts/${accountId}/email/routing/addresses?per_page=50`,
-    undefined,
+    `/accounts/${accountId}/email/routing/addresses`,
     OPTS,
   )
   return addresses.find((a) => a.email.toLowerCase() === email.toLowerCase())
@@ -379,17 +392,6 @@ function forwardTargets(config: {
     targets.add(config.catchAll.destination)
   }
   return [...targets]
-}
-
-/** The rules an apply matches its addresses against. */
-function readExistingRules(token: string, zoneId: string, OPTS: CfOptions): Promise<RoutingRule[]> {
-  return cf<RoutingRule[]>(
-    token,
-    'GET',
-    `/zones/${zoneId}/email/routing/rules?per_page=50`,
-    undefined,
-    OPTS,
-  )
 }
 
 const findRule = (rules: RoutingRule[], email: string): RoutingRule | undefined =>
@@ -714,13 +716,27 @@ export const cloudflareEmailModule = defineModule({
         // status endpoint variance: non-fatal
       }
 
+      // The apex's records carry no status of their own; the zone's settings do.
+      if (domain === zone.name) {
+        try {
+          const { status } = await readRoutingSettings(token, zoneId, OPTS)
+          if (status && status !== 'ready') {
+            console.log(
+              `  ⚠ Email Routing on ${domain} reports "${status}", not "ready"; mail may not flow`,
+            )
+          }
+        } catch (err) {
+          console.log(`  ⚠ Could not read Email Routing's status: ${(err as Error).message}`)
+        }
+      }
+
       // Pre-verify every forward destination before touching rules.
       for (const dest of forwardTargets(config)) {
         await ensureDestinationVerified(token, accountId, dest, OPTS)
       }
 
       // Upsert literal rules for each address.
-      const existingRules = await readExistingRules(token, zoneId, OPTS)
+      const existingRules = await listRules(token, zoneId, OPTS)
       for (const entry of config.addresses) {
         const email = `${entry.localPart}@${domain}`
         const body = addressRule(email, ruleAction(entry, ctx, `addresses[${entry.localPart}]`))
@@ -1026,7 +1042,7 @@ export const cloudflareEmailModule = defineModule({
           : { action: 'change', what, from, to }
       }
 
-      const rules = await readExistingRules(token, zoneId, OPTS)
+      const rules = await listRules(token, zoneId, OPTS)
       for (const entry of config.addresses) {
         const email = `${entry.localPart}@${domain}`
         steps.push(
