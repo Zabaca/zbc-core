@@ -813,14 +813,73 @@ describe('a subdomain’s routing records', () => {
     expect(said).not.toContain('⚠')
   })
 
-  test('at the apex, a zone that does not report ready is a warning', async () => {
+  test('at the apex, a zone that reports a fault is a warning', async () => {
     const { said } = await applied(RECORDS, 'example.com', 'misconfigured')
-    expect(said).toContain('reports "misconfigured", not "ready"')
+    expect(said).toContain('reports "misconfigured"')
+    for (const broken of ['unconfigured', 'misconfigured/locked']) {
+      expect((await applied(RECORDS, 'example.com', broken)).said).toContain(`reports "${broken}"`)
+    }
+    // Unlocked records are correctly configured ones.
+    expect((await applied(RECORDS, 'example.com', 'unlocked')).said).not.toContain('⚠')
 
     // The zone's status is its apex's, and says nothing of a subdomain.
     expect((await applied(SET_UP, 'mail.example.com', 'misconfigured')).said).not.toContain(
       'misconfigured',
     )
+  })
+
+  test('a plan says at the apex what an apply would warn of', async () => {
+    const said = async (status: string, domain: string) => {
+      routedZone(RECORDS, status)
+      const { steps } = await cloudflareEmailModule.plan!(config(domain), ctx as never)
+      return steps.find((step) => step.what === 'Email Routing on the zone')!.why
+    }
+
+    expect(await said('misconfigured', 'example.com')).toContain('reports "misconfigured"')
+    expect(await said('unlocked', 'example.com')).toBe('already on')
+    expect(await said('misconfigured', 'mail.example.com')).toBe('already on')
+  })
+
+  test('an unverified destination, listed only when asked for, is not made again', async () => {
+    const written: string[] = []
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = new URL(typeof input === 'string' ? input : input.toString())
+      const method = init?.method ?? 'GET'
+      if (method !== 'GET') written.push(`${method} ${url.pathname}`)
+      const path = url.pathname.replace(/^\/client\/v4\/(zones|accounts)\/[^/]+/, '')
+      const unverified = url.searchParams.get('verified') === 'false'
+      const result =
+        path === ''
+          ? { name: 'example.com' }
+          : path === '/email/routing'
+            ? { enabled: true, status: 'ready' }
+            : path === '/email/routing/addresses' && unverified
+              ? [{ email: 'me@else.example', verified: null }]
+              : []
+      return Response.json({ success: true, errors: [], result })
+    }) as typeof fetch
+    const forwarding = cloudflareEmailModule.configSchema.parse({
+      accountId: 'acct-1',
+      zoneId: 'zone-1',
+      domain: 'example.com',
+      enableSending: false,
+      enableRouting: true,
+      addresses: [{ localPart: 'hi', action: 'forward', destination: 'me@else.example' }],
+    })
+
+    const { steps } = await cloudflareEmailModule.plan!(forwarding, ctx as never)
+    const log = console.log
+    console.log = () => {}
+    try {
+      await expect(cloudflareEmailModule.apply(forwarding, ctx as never)).rejects.toThrow(
+        'is not verified yet',
+      )
+    } finally {
+      console.log = log
+    }
+
+    expect(steps.map((step) => step.what)).not.toContain('destination address me@else.example')
+    expect(written).toEqual([])
   })
 
   test('an apply finds a rule and a destination past the first page', async () => {
