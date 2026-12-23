@@ -1745,7 +1745,14 @@ export const cloudflareAccessModule = defineModule({
         const org = await cf<CfOrg>(token, 'GET', `${account}/access/organizations`)
         const live = (org.auth_domain ?? '').trim().toLowerCase()
         const refusal = teamDomainRefusal(config.teamDomain, live, config.accountId)
-        if (refusal) steps.push({ action: 'unknown', what: 'an apply would fail', why: refusal })
+        if (refusal) {
+          steps.push({
+            action: 'unknown',
+            what: 'an apply would fail',
+            why: refusal,
+            applyFails: true,
+          })
+        }
         const name = (org.name ?? '').trim()
         if (config.orgName !== undefined && name !== config.orgName && live === '') {
           // An apply refuses a rename it would have to invent the team domain for.
@@ -1753,6 +1760,7 @@ export const cloudflareAccessModule = defineModule({
             action: 'unknown',
             what: 'an apply would fail',
             why: 'the organisation reports no auth_domain, so it cannot be renamed yet',
+            applyFails: true,
           })
         } else if (config.orgName !== undefined && name !== config.orgName) {
           steps.push({

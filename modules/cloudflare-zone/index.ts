@@ -1013,7 +1013,13 @@ export const cloudflareZoneModule = defineModule({
       config,
       found.id,
     )
-    if (refusal) steps.push({ action: 'unknown', what: 'an apply would fail', why: refusal })
+    if (refusal)
+      steps.push({
+        action: 'unknown',
+        what: 'an apply would fail',
+        why: refusal,
+        applyFails: true,
+      })
     for (const record of plan.create) {
       steps.push({ action: 'create', what: recordName(record), to: recordValue(record) })
     }

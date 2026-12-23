@@ -617,11 +617,12 @@ export const d1Module = defineModule({
         for (const file of pending) {
           steps.push({ action: 'create', what: `migration ${file}`, why: 'not in the ledger' })
         }
-        if (pending.length > 0 && config.requireMerged) {
+        // With nothing pending too: apply's check is of the whole folder.
+        if (config.requireMerged) {
           steps.push({
             action: 'unknown',
             what: 'whether they are merged',
-            why: 'requireMerged is on, and asking the main branch starts git, which a plan does not; an apply refuses any that are not',
+            why: "requireMerged is on: an apply checks every file in the folder against the main branch, pending or not, and refuses any that differs. That starts git, which a plan doesn't",
           })
         }
         const applied = files.length - pending.length

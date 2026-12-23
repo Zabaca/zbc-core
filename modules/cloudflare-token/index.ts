@@ -289,14 +289,40 @@ function grantsOf(policies: HeldPolicy[], names: Map<string, string>): Map<strin
   return grants
 }
 
+/** A token as Cloudflare lists it. */
+interface ListedToken {
+  id: string
+  name: string
+  policies?: HeldPolicy[]
+  status?: string
+  condition?: { request_ip?: { in?: string[]; not_in?: string[] } }
+  expires_on?: string
+  not_before?: string
+}
+
+/**
+ * What a token holds that an apply's update, the name and the policies alone,
+ * does not send. Cloudflare's reference lists each as optional there and does
+ * not say what becomes of one left out.
+ */
+function unsentBy(token: ListedToken): string[] {
+  const restricted = Object.values(token.condition?.request_ip ?? {}).some((list) => list?.length)
+  return [
+    ...(restricted ? ['an IP restriction'] : []),
+    ...(token.expires_on ? ['an expiry'] : []),
+    ...(token.not_before ? ['a start date'] : []),
+    ...(token.status && token.status !== 'active' ? [`the status "${token.status}"`] : []),
+  ]
+}
+
 /** Account-owned token with the given name, if any. Single page by design:
  * an account approaching 500 tokens has bigger problems than this lookup. */
 async function findTokenByName(
   rootToken: string,
   accountId: string,
   name: string,
-): Promise<{ id: string; policies?: HeldPolicy[] } | undefined> {
-  const tokens = await cf<Array<{ id: string; name: string; policies?: HeldPolicy[] }>>(
+): Promise<ListedToken | undefined> {
+  const tokens = await cf<ListedToken[]>(
     rootToken,
     'GET',
     `/accounts/${accountId}/tokens?per_page=500`,
@@ -462,6 +488,14 @@ export const cloudflareTokenModule = defineModule({
       if (steps.length === 1) {
         steps.push({ action: 'keep', what: `${what} policies`, why: 'as declared' })
       }
+    }
+    const unsent = unsentBy(existing)
+    if (unsent.length > 0) {
+      steps.push({
+        action: 'unknown',
+        what: `${what} restrictions`,
+        why: `it has ${unsent.join(', ')}, which an apply's update does not send; Cloudflare does not say whether that keeps it`,
+      })
     }
     return { steps, outputs: { tokenId: existing.id, s3AccessKeyId: existing.id } }
   },

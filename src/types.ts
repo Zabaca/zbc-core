@@ -25,6 +25,8 @@ export interface PlanStep {
    * deployed again), so it is listed apart from a difference.
    */
   every?: boolean
+  /** An apply would stop here. A field, so a script need not read the words. */
+  applyFails?: boolean
 }
 
 /** What a module's `plan` answers. */

@@ -1850,21 +1850,22 @@ export const cloudflareModule = defineModule({
           'and this instance sets no workerName',
       )
     }
-    if (config.build) {
-      steps.push({ action: 'keep', what: 'build', why: 'not run here; an apply runs it first' })
-    }
-
     const exists = await workerExists(token.token, config.accountId, name)
-    const notCompared = 'code, vars, crons and Durable Object migrations are not compared'
+    const notCompared = 'code, vars, bindings, crons and Durable Object migrations are not compared'
+    const runs = config.build ? 'builds and deploys' : 'deploys'
     steps.push(
       exists
         ? {
             action: 'redeploy',
             what: `Worker ${name}`,
-            why: `an apply always deploys it; ${notCompared}`,
+            why: `an apply always ${runs} it; ${notCompared}`,
             every: true,
           }
-        : { action: 'create', what: `Worker ${name}` },
+        : {
+            action: 'create',
+            what: `Worker ${name}`,
+            ...(config.build ? { why: 'an apply builds it first; a plan runs no build' } : {}),
+          },
     )
 
     const declared = routesOfDeploy(config.routes, wranglerConfig, blockEnv)

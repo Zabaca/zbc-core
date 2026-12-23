@@ -284,7 +284,7 @@ function notMinted(config: Config, secrets: Record<string, string>): string | un
 
 /** The plan of a token an apply would refuse. */
 const applyFails = (why: string) => ({
-  steps: [{ action: 'unknown' as const, what: 'an apply would fail', why }],
+  steps: [{ action: 'unknown' as const, what: 'an apply would fail', why, applyFails: true }],
 })
 
 export const cloudflareStoredTokenModule = defineModule({
