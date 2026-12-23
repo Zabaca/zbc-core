@@ -1007,9 +1007,13 @@ function wranglerConfigOf(workdir: string): Record<string, any> | undefined {
     if (!fs.existsSync(full)) continue
     try {
       const text = fs.readFileSync(full, 'utf8')
+      // Not `Bun.TOML` by name: a project that typechecks its infra without
+      // Bun's types would fail on the one word.
+      const { TOML } = (globalThis as unknown as { Bun: { TOML: { parse(t: string): unknown } } })
+        .Bun
       return (
         file.endsWith('.toml')
-          ? Bun.TOML.parse(text)
+          ? TOML.parse(text)
           : JSON.parse(stripTrailingCommas(stripJsoncComments(text)))
       ) as Record<string, any>
     } catch {
