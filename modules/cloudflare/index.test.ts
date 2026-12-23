@@ -5,6 +5,7 @@ import * as os from 'node:os'
 import * as path from 'node:path'
 import {
   cloudflareModule,
+  deleteLookup,
   declaredCustomDomains,
   patchRoutes,
   routeUrl,
@@ -1233,11 +1234,15 @@ const KV_AFTER_DELETE = [
   '🪵  Logs were written to "/home/runner/.config/.wrangler/logs/wrangler-x.log"',
 ].join('\n')
 
-/** Cloudflare's answer to "is there a Worker of this name"; records what was asked. */
-function worker(status: number, code?: number): string[] {
+/**
+ * Cloudflare's answers to "is there a Worker of this name", in turn (the last
+ * one repeats); records what was asked.
+ */
+function worker(...answers: Array<[status: number, code?: number]>): string[] {
   const asked: string[] = []
   globalThis.fetch = (async (input: string | URL | Request) => {
     asked.push(new URL(input instanceof Request ? input.url : input.toString()).pathname)
+    const [status, code] = answers[Math.min(asked.length, answers.length) - 1]!
     const ok = status < 300
     return new Response(
       JSON.stringify({
@@ -1253,8 +1258,15 @@ function worker(status: number, code?: number): string[] {
 
 describe('cloudflare destroy: a failed `wrangler delete` is checked against Cloudflare', () => {
   const realFetch = globalThis.fetch
+  const realSleep = deleteLookup.sleep
+  let waited: number[] = []
+  beforeEach(() => {
+    waited = []
+    deleteLookup.sleep = async (ms) => void waited.push(ms)
+  })
   afterEach(() => {
     globalThis.fetch = realFetch
+    deleteLookup.sleep = realSleep
     delete process.env.STUB_DELETE_SAYS
   })
 
@@ -1274,7 +1286,7 @@ describe('cloudflare destroy: a failed `wrangler delete` is checked against Clou
   const SERVICES = '/client/v4/accounts/acct-1/workers/services/'
 
   test('a Worker Cloudflare no longer has is gone, and what wrangler said is printed', async () => {
-    const asked = worker(404, 10090)
+    const asked = worker([404, 10090])
     const { error, log } = await destroy({ config: { workerName: 'app-pr-7' } })
 
     expect(error).toBeUndefined()
@@ -1284,15 +1296,50 @@ describe('cloudflare destroy: a failed `wrangler delete` is checked against Clou
   })
 
   test('a Worker Cloudflare still has is standing', async () => {
-    worker(200)
+    worker([200])
     const { error } = await destroy({ config: { workerName: 'app-pr-7' } })
 
     expect(error?.message).toContain('Worker was not deleted: Cloudflare still has "app-pr-7"')
     expect((error as never)?.[Symbol.for('zbc.destroy.leftStanding')]).toBe(true)
   })
 
+  test('it is asked again before a Worker is called standing', async () => {
+    const asked = worker([200])
+    const { error } = await destroy({ config: { workerName: 'app-pr-7' } })
+
+    expect(error?.message).toContain('Cloudflare still has "app-pr-7"')
+    expect(asked).toHaveLength(4)
+    expect(waited).toEqual([1000, 2000, 4000])
+  })
+
+  test('a Worker gone by a later asking is gone', async () => {
+    const asked = worker([200], [200], [404, 10090])
+    const { error, log } = await destroy({ config: { workerName: 'app-pr-7' } })
+
+    expect(error).toBeUndefined()
+    expect(asked).toHaveLength(3)
+    expect(waited).toEqual([1000, 2000])
+    expect(log).toContain('Worker "app-pr-7" is gone')
+  })
+
+  test('a later asking that fails is a failed lookup', async () => {
+    worker([200], [403, 10000])
+    const { error } = await destroy({ config: { workerName: 'app-pr-7' } })
+
+    expect(error?.message).toContain('asking Cloudflare whether "app-pr-7" exists failed')
+    expect((error as never)?.[Symbol.for('zbc.destroy.leftStanding')]).toBe(true)
+  })
+
+  test('an answer that it is gone is not asked for twice', async () => {
+    const asked = worker([404, 10090])
+    await destroy({ config: { workerName: 'app-pr-7' } })
+
+    expect(asked).toHaveLength(1)
+    expect(waited).toEqual([])
+  })
+
   test('a lookup that fails is standing, and says the lookup failed', async () => {
-    worker(403, 10000)
+    worker([403, 10000])
     const { error } = await destroy({ config: { workerName: 'app-pr-7' } })
 
     expect(error?.message).toContain('asking Cloudflare whether "app-pr-7" exists failed')
@@ -1311,7 +1358,7 @@ describe('cloudflare destroy: a failed `wrangler delete` is checked against Clou
     ],
     ['wrangler.toml', 'name = "app"\n[env.preview]\nvars = {}\n', 'preview', 'app-preview'],
   ])('with no workerName the name is read from %s', async (file, text, wranglerEnv, name) => {
-    const asked = worker(404, 10007)
+    const asked = worker([404, 10007])
     const { error } = await destroy({ files: { [file]: text }, config: { wranglerEnv } })
 
     expect(error).toBeUndefined()
@@ -1319,7 +1366,7 @@ describe('cloudflare destroy: a failed `wrangler delete` is checked against Clou
   })
 
   test('with no name to ask with, it is standing and nothing is asked', async () => {
-    const asked = worker(404, 10090)
+    const asked = worker([404, 10090])
     const { error } = await destroy()
 
     expect(error?.message).toContain('no name for it could be read')

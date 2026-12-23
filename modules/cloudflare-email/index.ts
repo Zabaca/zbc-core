@@ -34,6 +34,23 @@ import {
  *   pointing high-volume projects at it.
  * - Sending onboarding adds an SPF record; if the (sub)domain already has one,
  *   merge them manually: two SPF records break SPF evaluation entirely.
+ *
+ * Destroy, for an instance with `enableRouting` (one without it asks nothing of
+ * routing): it deletes the `zbc:` rules of the addresses it declares and resets
+ * the catch-all if it declares one. Another `zbc:` rule on the domain is
+ * another instance's, or an address since taken out of the config: it is left
+ * and named. Routing is one switch for the whole zone, so it is turned off only
+ * when no enabled rule and no enabled catch-all is left, WHOEVER made it,
+ * because someone's mail depends on a rule made by hand as much as on one of
+ * ours. Otherwise it stays on, what still uses it is named, and that is a
+ * success. If what is left cannot be listed, it is not turned off and the
+ * destroy fails. A second destroy finds routing off and leaves it, or looks
+ * again and turns it off if the last user has gone.
+ *
+ * Two things rely on routing with no rule to show for it, and the API does not
+ * tell: a Worker that sends from a zone with Email Routing and no Email Sending,
+ * and routing records edited to point at another provider, which Cloudflare
+ * deletes with its own. So turning it off says so.
  */
 
 /**
@@ -124,6 +141,55 @@ const isCatchAll = (rule: RoutingRule): boolean =>
 const addressOf = (rule: RoutingRule): string | undefined =>
   rule.matchers?.find((matcher) => matcher.type === 'literal')?.value
 
+/** Every routing rule in the zone; the catch-all is one of them. */
+async function listRules(token: string, zoneId: string, OPTS: CfOptions): Promise<RoutingRule[]> {
+  const rules: RoutingRule[] = []
+  for (let page = 1; page <= 100; page++) {
+    const batch = await cf<RoutingRule[]>(
+      token,
+      'GET',
+      `/zones/${zoneId}/email/routing/rules?per_page=50&page=${page}`,
+      undefined,
+      OPTS,
+    )
+    rules.push(...batch)
+    if (batch.length < 50) return rules
+  }
+  throw new Error('the listing did not end after 100 pages')
+}
+
+/**
+ * What in the zone still uses routing, each by name: every enabled rule and an
+ * enabled catch-all. Only what says it is disabled is taken to be.
+ */
+async function routingUsers(
+  token: string,
+  zoneId: string,
+  /** Rules this run has deleted, in case the listing trails the delete. */
+  deleted: Set<string>,
+  OPTS: CfOptions,
+): Promise<string[]> {
+  const rules = await listRules(token, zoneId, OPTS)
+  const catchAll = await cf<RoutingRule>(
+    token,
+    'GET',
+    `/zones/${zoneId}/email/routing/rules/catch_all`,
+    undefined,
+    OPTS,
+  )
+  const users = rules
+    .filter((rule) => !isCatchAll(rule) && rule.enabled !== false && !deleted.has(rule.id))
+    .map((rule) => {
+      const address = addressOf(rule)
+      return `rule ${rule.name || rule.id}${address ? ` (${address})` : ''}`
+    })
+  if (catchAll.enabled !== false) {
+    const actions = (catchAll.actions ?? []).map((a) => [a.type, ...(a.value ?? [])].join(' → '))
+    users.push(`the catch-all${actions.length ? ` (${actions.join(', ')})` : ''}`)
+  }
+  return users
+}
+
 /**
  * Say which of Email Routing's DNS records are still on the domain after a
  * destroy. Disabling routing takes the zone's own; whether it takes the ones
@@ -134,6 +200,7 @@ async function reportRoutingDns(
   token: string,
   zoneId: string,
   domain: string,
+  turnedOff: boolean,
   OPTS: CfOptions,
 ): Promise<void> {
   try {
@@ -146,7 +213,11 @@ async function reportRoutingDns(
     )
     const left = records.filter((record) => /\.mx\.cloudflare\.net\b/.test(record.content))
     if (left.length === 0) return
-    console.log(`  ⚠ Email Routing records still in DNS, which this destroy does not remove:`)
+    console.log(
+      turnedOff
+        ? `  ⚠ Email Routing records still in DNS, which this destroy does not remove:`
+        : `  Email Routing records on ${domain} stay in DNS, since routing was not turned off:`,
+    )
     for (const { type, name, content } of left) console.log(`      ${type} ${name} ${content}`)
   } catch (err) {
     console.log(
@@ -565,7 +636,7 @@ export const cloudflareEmailModule = defineModule({
     const { domain } = config
     const zoneId = await zoneIdFor(config, ctx, token, OPTS)
 
-    console.log(`  ⚠ DESTROYING email config for ${domain}: mail for this domain WILL STOP.`)
+    console.log(`  ⚠ DESTROYING email config for ${domain}: mail that depends on it WILL STOP.`)
 
     // Every step is tried, whatever happened to the one before it, and what
     // could not be removed is thrown together at the end (ADR-0028). Nothing
@@ -594,22 +665,16 @@ export const cloudflareEmailModule = defineModule({
     if (!config.enableRouting) {
       console.log('  Routing: this instance declares no routing, so the zone’s is left as it is')
     } else {
-      // Remove this domain's managed rules. The catch-all is in the same listing
-      // and cannot be deleted, so it is left to the step below.
-      const rules: RoutingRule[] = []
+      // Remove the managed rules of the addresses this instance declares. The
+      // catch-all is in the same listing and cannot be deleted, so it is left to
+      // the step below.
+      const declared = new Set(
+        config.addresses.map((a) => `${a.localPart}@${domain}`.toLowerCase()),
+      )
+      const deleted = new Set<string>()
+      let rules: RoutingRule[] = []
       await attempt('routing rules (could not be listed)', async () => {
-        for (let page = 1; page <= 100; page++) {
-          const batch = await cf<RoutingRule[]>(
-            token,
-            'GET',
-            `/zones/${zoneId}/email/routing/rules?per_page=50&page=${page}`,
-            undefined,
-            OPTS,
-          )
-          rules.push(...batch)
-          if (batch.length < 50) return
-        }
-        throw new Error('the listing did not end after 100 pages')
+        rules = await listRules(token, zoneId, OPTS)
       })
       for (const rule of rules) {
         if (!rule.name?.startsWith(RULE_PREFIX) || isCatchAll(rule)) continue
@@ -620,6 +685,13 @@ export const cloudflareEmailModule = defineModule({
         }
         // Exactly this domain: a sub-domain's rules are its own instance's.
         if (!address.toLowerCase().endsWith(`@${domain.toLowerCase()}`)) continue
+        if (!declared.has(address.toLowerCase())) {
+          console.log(
+            `  Left rule ${rule.name}: this instance does not declare that address. If nothing\n` +
+              `  uses it, delete it in the Cloudflare dashboard and run destroy again.`,
+          )
+          continue
+        }
         await attempt(
           `routing rule ${rule.name}`,
           async () => {
@@ -630,6 +702,7 @@ export const cloudflareEmailModule = defineModule({
               undefined,
               OPTS,
             )
+            deleted.add(rule.id)
             console.log(`  Deleted rule ${rule.name}`)
           },
           notFound,
@@ -663,25 +736,44 @@ export const cloudflareEmailModule = defineModule({
         )
       }
 
+      // Last, once this instance's own are gone: routing is the zone's.
+      let turnedOff = false
+      const isOff = async (): Promise<boolean> => {
+        const settings = await cf<{ enabled?: boolean }>(
+          token,
+          'GET',
+          `/zones/${zoneId}/email/routing`,
+          undefined,
+          OPTS,
+        )
+        return (turnedOff = settings.enabled === false)
+      }
       await attempt(
         'routing on the zone',
         async () => {
+          if (await isOff()) {
+            console.log('  Routing: already off on the zone')
+            return
+          }
+          const users = await routingUsers(token, zoneId, deleted, OPTS)
+          if (users.length > 0) {
+            console.log('  Routing stays on for the zone, which is still used by:')
+            for (const user of users) console.log(`      ${user}`)
+            return
+          }
           await cf(token, 'POST', `/zones/${zoneId}/email/routing/disable`, undefined, OPTS)
-          console.log(`  Routing disabled on zone`)
+          turnedOff = true
+          console.log(
+            `  Routing disabled on zone: no enabled rule or catch-all was left. Cloudflare also\n` +
+              `  removes the MX, SPF and DKIM records it added to the root domain for routing, even\n` +
+              `  ones since edited to point at another provider. Anything that sends from this zone\n` +
+              `  without Email Sending set up, a Worker or an API call, may stop working.`,
+          )
         },
-        async () =>
-          (
-            await cf<{ enabled?: boolean }>(
-              token,
-              'GET',
-              `/zones/${zoneId}/email/routing`,
-              undefined,
-              OPTS,
-            )
-          ).enabled === false,
+        isOff,
       )
 
-      await reportRoutingDns(token, zoneId, domain, OPTS)
+      await reportRoutingDns(token, zoneId, domain, turnedOff, OPTS)
     }
 
     if (config.enableSending) {

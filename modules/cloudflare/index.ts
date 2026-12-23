@@ -1035,6 +1035,28 @@ async function workerExists(apiToken: string, accountId: string, script: string)
   throw new Error(`HTTP ${res.status}${said.length ? `: ${said.join('; ')}` : ''}`)
 }
 
+/**
+ * How long a failed delete waits on a Worker Cloudflare still answers for, in
+ * case the answer trails the delete. Exported so a test need not sit it out.
+ */
+export const deleteLookup = {
+  waitsMs: [1000, 2000, 4000],
+  sleep: (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms)),
+}
+
+/** `workerExists`, asked again for as long as it says the Worker is there. */
+async function workerSurvives(
+  apiToken: string,
+  accountId: string,
+  script: string,
+): Promise<boolean> {
+  for (const ms of deleteLookup.waitsMs) {
+    if (!(await workerExists(apiToken, accountId, script))) return false
+    await deleteLookup.sleep(ms)
+  }
+  return workerExists(apiToken, accountId, script)
+}
+
 /** wrangler's warning blocks in what a command printed. */
 function warningsOf(output: string): string[] {
   const found: string[] = []
@@ -1669,9 +1691,9 @@ export const cloudflareModule = defineModule({
         console.log('  Worker is already gone')
         return
       }
-      // A failed command is not a Worker still there: wrangler before 4.129.0
-      // deletes it and THEN lists KV namespaces, which a token with no KV
-      // access cannot do. So Cloudflare is asked.
+      // A failed command is not a Worker still there: wrangler deletes the
+      // Worker, then lists KV namespaces, which a token with no KV access
+      // cannot do. So Cloudflare is asked.
       const standing = (why: string) =>
         Object.assign(new Error(`Worker was not deleted${why}\n${said}`), {
           [Symbol.for('zbc.destroy.leftStanding')]: true,
@@ -1684,7 +1706,7 @@ export const cloudflareModule = defineModule({
       }
       let exists: boolean
       try {
-        exists = await workerExists(apiToken, config.accountId, script)
+        exists = await workerSurvives(apiToken, config.accountId, script)
       } catch (lookup) {
         throw standing(
           `, as far as can be told: asking Cloudflare whether "${script}" exists failed (${(lookup as Error).message}).`,

@@ -286,49 +286,68 @@ describe('the zone by name', () => {
 
 const writes = (calls: string[]) => calls.filter((c) => !c.startsWith('GET '))
 
-const rule = (id: string, value?: string) => ({
+const rule = (id: string, value?: string, enabled = true) => ({
   id,
   name: `zbc:${value ?? id}`,
+  enabled,
   matchers: value ? [{ type: 'literal', field: 'to', value }] : [],
 })
 
+const catchAll = (enabled: boolean, name = 'zbc:catch-all') => ({
+  id: 'r-all',
+  name,
+  enabled,
+  matchers: [{ type: 'all' }],
+  actions: [{ type: 'worker', value: ['other-worker'] }],
+})
+
+const declare = (...names: string[]) =>
+  names.map((localPart) => ({ localPart, action: 'worker', workerName: 'w' }))
+
+const isAll = (entry: any) => entry.matchers.some((m: any) => m.type === 'all')
+
 describe('destroy', () => {
   const Z = '/client/v4/zones/zone-1'
+  // This instance's two rules and the catch-all it declares; the hand-made one
+  // is switched off, so nothing else in the zone uses routing.
   const RULES = [
-    {
-      id: 'r-a',
-      name: 'zbc:a@example.com',
-      matchers: [{ type: 'literal', value: 'a@example.com' }],
-    },
-    {
-      id: 'r-b',
-      name: 'zbc:b@example.com',
-      matchers: [{ type: 'literal', value: 'b@example.com' }],
-    },
-    { id: 'r-own', name: 'by hand', matchers: [{ type: 'literal', value: 'c@example.com' }] },
-    { id: 'r-all', name: 'zbc:catch-all', enabled: true, matchers: [{ type: 'all' }] },
+    rule('r-a', 'a@example.com'),
+    rule('r-b', 'b@example.com'),
+    { ...rule('r-own', 'c@example.com', false), name: 'by hand' },
+    catchAll(true),
   ]
 
   type Answer = [result: unknown, status?: number]
 
-  /** A zone with everything on it; `answers` overrides a `METHOD path` route. */
-  function install(answers: Record<string, Answer> = {}, rules: unknown[] = RULES): string[] {
+  /**
+   * A zone with everything on it, which forgets what is deleted and keeps what
+   * is not; `answers` overrides a `METHOD path` route.
+   */
+  function install(answers: Record<string, Answer> = {}, rules: any[] = RULES): string[] {
     const calls: string[] = []
+    let live = rules.map((entry) => ({ ...entry }))
     globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
       const url = new URL(typeof input === 'string' ? input : input.toString())
       const method = init?.method ?? 'GET'
       const key = `${method} ${url.pathname.replace(Z, '')}`
       calls.push(key)
+      const page = Number(url.searchParams.get('page') ?? 1)
       const [result, status = 200] =
         answers[key] ??
         (key === 'GET /email/routing/rules'
-          ? [url.searchParams.get('page') === '2' ? rules.slice(50) : rules.slice(0, 50)]
-          : key === 'GET /email/sending/subdomains'
-            ? [[{ tag: 'sub-1', name: 'example.com', enabled: true }]]
-            : key === 'GET /dns_records'
-              ? [[]]
-              : [{}])
+          ? [live.slice((page - 1) * 50, page * 50)]
+          : key === 'GET /email/routing/rules/catch_all'
+            ? [live.find(isAll) ?? { enabled: false }]
+            : key === 'GET /email/sending/subdomains'
+              ? [[{ tag: 'sub-1', name: 'example.com', enabled: true }]]
+              : key === 'GET /dns_records'
+                ? [[]]
+                : [{}])
       const ok = status < 300
+      if (ok && method === 'DELETE') live = live.filter((r) => !url.pathname.endsWith(`/${r.id}`))
+      if (ok && key === 'PUT /email/routing/rules/catch_all') {
+        live = live.map((r) => (isAll(r) ? { ...r, enabled: false } : r))
+      }
       return new Response(
         JSON.stringify({
           success: ok,
@@ -348,6 +367,7 @@ describe('destroy', () => {
       domain: 'example.com',
       enableSending: true,
       enableRouting: true,
+      addresses: declare('a', 'b'),
       catchAll: { action: 'drop' },
     })
   const thrown = () =>
@@ -360,11 +380,12 @@ describe('destroy', () => {
       (e: Error) => e,
     )
 
+  const DISABLE_STEP = 'POST /email/routing/disable'
   const EVERY_STEP = [
     'DELETE /email/routing/rules/r-a',
     'DELETE /email/routing/rules/r-b',
     'PUT /email/routing/rules/catch_all',
-    'POST /email/routing/disable',
+    DISABLE_STEP,
     'DELETE /email/sending/subdomains/sub-1',
   ]
 
@@ -378,7 +399,8 @@ describe('destroy', () => {
     const calls = install({ 'DELETE /email/routing/rules/r-a': [null, 500] })
     const error = await thrown()
 
-    expect(writes(calls)).toEqual(EVERY_STEP)
+    // The rule that is left still uses routing, so it stays on.
+    expect(writes(calls)).toEqual(EVERY_STEP.filter((step) => step !== DISABLE_STEP))
     expect(error?.message).toContain('example.com still stands')
     expect(error?.message).toContain('rule zbc:a@example.com')
     expect(error?.message).not.toContain('zbc:b@example.com')
@@ -386,12 +408,8 @@ describe('destroy', () => {
   })
 
   test('rules past the first page are removed too', async () => {
-    const many = Array.from({ length: 51 }, (_, i) => ({
-      id: `r-${i}`,
-      name: `zbc:${i}@example.com`,
-      matchers: [{ type: 'literal', value: `${i}@example.com` }],
-    }))
-    const calls = install({}, many)
+    const many = Array.from({ length: 50 }, (_, i) => rule(`r-${i}`, `${i}@x.test`, false))
+    const calls = install({}, [...many, rule('r-50', 'a@example.com')])
     expect(await thrown()).toBeUndefined()
     expect(calls).toContain('DELETE /email/routing/rules/r-50')
   })
@@ -464,12 +482,11 @@ describe('destroy', () => {
 
   test('a catch-all this instance does not declare is another one’s, and stays', async () => {
     const calls = install()
-    await run({ enableRouting: true, enableSending: false })
+    await run({ enableRouting: true, enableSending: false, addresses: declare('a', 'b') })
 
     expect(writes(calls)).toEqual([
       'DELETE /email/routing/rules/r-a',
       'DELETE /email/routing/rules/r-b',
-      'POST /email/routing/disable',
     ])
   })
 
@@ -481,14 +498,44 @@ describe('destroy', () => {
       rule('r-other', 'a@notexample.com'),
       rule('r-bare'),
     ])
-    const log = await run({ enableRouting: true, enableSending: false })
+    const log = await run({
+      enableRouting: true,
+      enableSending: false,
+      addresses: declare('a', 'b'),
+    })
 
     expect(writes(calls)).toEqual([
       'DELETE /email/routing/rules/r-own',
       'DELETE /email/routing/rules/r-case',
-      'POST /email/routing/disable',
     ])
     expect(log).toContain('Left rule zbc:r-bare')
+  })
+
+  test('another instance’s address on the same domain is left, and keeps routing on', async () => {
+    const calls = install({}, [
+      rule('r-a', 'a@example.com'),
+      rule('r-sibling', 'sibling@example.com'),
+    ])
+    const log = await run({ enableRouting: true, enableSending: false, addresses: declare('a') })
+
+    expect(writes(calls)).toEqual(['DELETE /email/routing/rules/r-a'])
+    expect(log).toContain('Left rule zbc:sibling@example.com')
+    expect(log).toContain('rule zbc:sibling@example.com (sibling@example.com)')
+  })
+
+  test('a listing that still shows a rule just deleted does not keep routing on', async () => {
+    const calls = install({ 'GET /email/routing/rules': [[rule('r-a', 'a@example.com')]] }, [])
+    await run({ enableRouting: true, enableSending: false, addresses: declare('a') })
+
+    expect(writes(calls)).toEqual(['DELETE /email/routing/rules/r-a', DISABLE_STEP])
+  })
+
+  test('turning routing off says what may rely on it without a rule', async () => {
+    install({}, [])
+    const log = await run({ enableRouting: true, enableSending: false })
+
+    expect(log).toContain('edited to point at another provider')
+    expect(log).toContain('a Worker or an API call, may stop working')
   })
 
   test('routing DNS still on the domain is printed', async () => {
@@ -505,11 +552,118 @@ describe('destroy', () => {
         ],
       ],
     })
-    const log = await run({ enableRouting: true, enableSending: false })
+    const log = await run({
+      enableRouting: true,
+      enableSending: false,
+      addresses: declare('a', 'b'),
+      catchAll: { action: 'drop' },
+    })
 
     expect(log).toContain('still in DNS')
     expect(log).toContain('MX example.com route1.mx.cloudflare.net')
     expect(log).toContain('TXT example.com')
     expect(log).not.toContain('mx.elsewhere.test')
+  })
+
+  // Routing is one switch for the zone, so it goes off with the last thing that
+  // uses it and not before.
+  const own = {
+    enableRouting: true,
+    enableSending: false,
+    addresses: declare('a'),
+    catchAll: { action: 'drop' },
+  }
+  test.each([
+    [
+      'another instance’s rule on a sub-domain',
+      rule('r-sub', 'x@mail.example.com'),
+      'rule zbc:x@mail.example.com (x@mail.example.com)',
+    ],
+    [
+      'a rule zbc did not make, on this domain',
+      { ...rule('r-hand', 'me@example.com'), name: 'by hand' },
+      'rule by hand (me@example.com)',
+    ],
+    ['an enabled rule with no address', rule('r-bare'), 'rule zbc:r-bare'],
+  ])('%s keeps routing on', async (_what, other, named) => {
+    const calls = install({}, [rule('r-a', 'a@example.com'), other, catchAll(true)])
+    const log = await run(own)
+
+    expect(writes(calls)).not.toContain(DISABLE_STEP)
+    expect(log).toContain('Routing stays on for the zone')
+    expect(log).toContain(named)
+    expect(log).not.toContain('zbc:a@example.com (')
+  })
+
+  test('an enabled catch-all that is not this instance’s keeps routing on', async () => {
+    const calls = install({}, [rule('r-a', 'a@example.com'), catchAll(true, '')])
+    const log = await run({ enableRouting: true, enableSending: false, addresses: declare('a') })
+
+    expect(writes(calls)).toEqual(['DELETE /email/routing/rules/r-a'])
+    expect(log).toContain('the catch-all (worker → other-worker)')
+  })
+
+  test('rules and a catch-all that are switched off do not count', async () => {
+    const calls = install({}, [rule('r-sub', 'x@mail.example.com', false), catchAll(false)])
+    await run({ enableRouting: true, enableSending: false })
+
+    expect(writes(calls)).toEqual([DISABLE_STEP])
+  })
+
+  test('a user past the first page is found', async () => {
+    const many = Array.from({ length: 50 }, (_, i) => rule(`r-${i}`, `${i}@x.test`, false))
+    const calls = install({}, [...many, rule('r-late', 'x@mail.example.com')])
+    await run(own)
+
+    expect(writes(calls)).not.toContain(DISABLE_STEP)
+  })
+
+  test.each([['GET /email/routing/rules'], ['GET /email/routing/rules/catch_all']])(
+    'when %s fails, routing is not turned off and the destroy fails',
+    async (route) => {
+      const calls = install({ [route]: [null, 500] })
+      const error = await run(own).then(
+        () => undefined,
+        (e: Error) => e,
+      )
+
+      expect(writes(calls)).not.toContain(DISABLE_STEP)
+      expect(error?.message).toContain('routing on the zone')
+      expect((error as never)?.[Symbol.for('zbc.destroy.leftStanding')]).toBe(true)
+    },
+  )
+
+  test('a rule of its own that will not delete keeps routing on, and fails', async () => {
+    const calls = install({ 'DELETE /email/routing/rules/r-a': [null, 500] })
+    const error = await run(own).then(
+      () => undefined,
+      (e: Error) => e,
+    )
+
+    expect(writes(calls)).not.toContain(DISABLE_STEP)
+    expect(error?.message).toContain('rule zbc:a@example.com')
+  })
+
+  test('a second destroy of a zone already switched off asks nothing more of it', async () => {
+    const calls = install({ 'GET /email/routing': [{ enabled: false }] }, [catchAll(false)])
+    const log = await run(own)
+
+    expect(writes(calls)).toEqual(['PUT /email/routing/rules/catch_all'])
+    expect(log).toContain('Routing: already off on the zone')
+  })
+
+  test('records on the domain are not reported as left over while routing stays on', async () => {
+    install(
+      {
+        'GET /dns_records': [
+          [{ type: 'MX', name: 'example.com', content: 'route1.mx.cloudflare.net' }],
+        ],
+      },
+      [rule('r-sub', 'x@mail.example.com')],
+    )
+    const log = await run(own)
+
+    expect(log).toContain('stay in DNS, since routing was not turned off')
+    expect(log).not.toContain('does not remove')
   })
 })
