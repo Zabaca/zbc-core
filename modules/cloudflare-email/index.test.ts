@@ -667,3 +667,130 @@ describe('destroy', () => {
     expect(log).not.toContain('does not remove')
   })
 })
+
+// The shapes `GET email/routing/dns` answers with, as read from the live API on
+// 2026-12-23: a subdomain answers `{ errors, records }`, the apex an array.
+const mxRecord = (n: number) => ({
+  name: 'mail.example.com',
+  content: `route${n}.mx.cloudflare.net`,
+  type: 'MX',
+  priority: n * 10,
+  ttl: 1,
+})
+
+/** A zone of one routed subdomain; hands back what was POSTed. */
+function routedZone(dns: unknown) {
+  const posted: unknown[] = []
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = new URL(typeof input === 'string' ? input : input.toString())
+    const path = url.pathname.replace('/client/v4/zones/zone-1', '')
+    if (init?.method === 'POST') posted.push([path, JSON.parse(String(init.body))])
+    const result =
+      path === ''
+        ? { name: 'example.com' }
+        : path === '/email/routing'
+          ? { enabled: true }
+          : path === '/email/routing/dns'
+            ? dns
+            : []
+    return Response.json({ success: true, errors: [], result })
+  }) as typeof fetch
+  return posted
+}
+
+describe('a subdomain’s routing records', () => {
+  const SPF = { name: 'mail.example.com', content: 'v=spf1 ~all', type: 'TXT', ttl: 1 }
+  const RECORDS = [mxRecord(1), mxRecord(2), mxRecord(3), SPF]
+  const SET_UP = { errors: null, records: RECORDS }
+  const NOT_SET_UP = {
+    errors: RECORDS.map((missing) => ({
+      code: missing.type === 'MX' ? 'mx.missing' : 'spf.missing',
+      missing,
+    })),
+    records: RECORDS,
+  }
+
+  const config = (domain: string) =>
+    cloudflareEmailModule.configSchema.parse({
+      accountId: 'acct-1',
+      zoneId: 'zone-1',
+      domain,
+      enableSending: false,
+      enableRouting: true,
+    })
+  const ctx = { secrets: { CLOUDFLARE_API_TOKEN: 'tok' }, imports: {}, projectRoot: '/tmp' }
+
+  async function applied(dns: unknown, domain = 'mail.example.com') {
+    const posted = routedZone(dns)
+    const said: string[] = []
+    const log = console.log
+    console.log = (line: string) => void said.push(line)
+    try {
+      const out = await cloudflareEmailModule.apply(config(domain), ctx as never)
+      return { posted, said: said.join('\n'), status: (out as { dnsStatus: object }).dnsStatus }
+    } finally {
+      console.log = log
+    }
+  }
+
+  async function planned(dns: unknown) {
+    const posted = routedZone(dns)
+    const { steps } = await cloudflareEmailModule.plan!(config('mail.example.com'), ctx as never)
+    expect(posted).toEqual([])
+    return steps.find((step) => step.what === 'routing records for mail.example.com')!
+  }
+
+  const PROVISION = [['/email/routing/dns', { name: 'mail.example.com' }]]
+
+  test('that are there are kept, and not asked for again', async () => {
+    expect(await planned(SET_UP)).toMatchObject({ action: 'keep' })
+    const { posted, said, status } = await applied(SET_UP)
+
+    expect(posted).toEqual([])
+    expect(status).toEqual({
+      'MX mail.example.com': 'unreported',
+      'TXT mail.example.com': 'unreported',
+    })
+    expect(said).not.toContain('not yet verified')
+  })
+
+  test('that Cloudflare names as missing are asked for, though it lists them', async () => {
+    expect(await planned(NOT_SET_UP)).toMatchObject({
+      action: 'create',
+      why: 'Cloudflare reports mx.missing, spf.missing',
+    })
+    const { posted, status } = await applied(NOT_SET_UP)
+
+    expect(posted).toEqual(PROVISION)
+    expect(status).toEqual({
+      'MX mail.example.com': 'missing',
+      'TXT mail.example.com': 'missing',
+    })
+  })
+
+  test('as a plain array of them still read', async () => {
+    expect(await planned(RECORDS)).toMatchObject({ action: 'keep' })
+    expect((await applied(RECORDS)).posted).toEqual([])
+    expect(await planned([])).toMatchObject({ action: 'create' })
+    expect((await applied([])).posted).toEqual(PROVISION)
+  })
+
+  test('are not guessed at from an answer this does not read', async () => {
+    for (const dns of [
+      { errors: [{ code: 'mx.foreign' }], records: RECORDS },
+      { errors: null, records: [] },
+      { records: RECORDS },
+      {},
+    ]) {
+      expect(await planned(dns)).toMatchObject({ action: 'unknown' })
+      expect((await applied(dns)).posted).toEqual(PROVISION)
+    }
+  })
+
+  test('at the apex, with no status, are no warning', async () => {
+    const { said, posted } = await applied(RECORDS, 'example.com')
+
+    expect(posted).toEqual([])
+    expect(said).not.toContain('not yet verified')
+  })
+})

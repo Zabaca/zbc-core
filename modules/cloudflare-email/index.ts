@@ -275,27 +275,73 @@ async function routingIsOn(token: string, zoneId: string, OPTS: CfOptions): Prom
   return settings.enabled === true || settings.status === 'ready'
 }
 
+/** What Cloudflare says of a subdomain's routing records. */
+type SubdomainRouting =
+  | { state: 'there' }
+  /** `codes` as Cloudflare names them, such as `mx.missing`; none where it names nothing. */
+  | { state: 'missing'; codes: string[] }
+  | { state: 'unread'; why: string }
+
+/** What `GET email/routing/dns` holds: records, and where it names them, what is wrong. */
+interface RoutingDnsAnswer {
+  records: Array<Record<string, unknown>>
+  errors: Array<{ code?: unknown; missing?: Record<string, unknown> }> | undefined
+}
+
 /**
- * Whether a subdomain still needs its routing records. Some API versions only
- * expose subdomain enrollment by POST and answer 404 here, which needs them too.
+ * Read either shape of that answer. A plain array is the records; the zone's
+ * apex answers so. A subdomain answers `{ errors, records }`, where `records`
+ * is what it SHOULD have, there or not, and `errors` names each one it lacks
+ * (`{ code: 'mx.missing', missing: record }`; `null` when it lacks none).
  */
-async function subdomainLacksRouting(
+function readRoutingDns(answer: unknown): RoutingDnsAnswer | undefined {
+  if (Array.isArray(answer)) return { records: answer, errors: undefined }
+  const { records, errors } = (answer ?? {}) as { records?: unknown; errors?: unknown }
+  if (!Array.isArray(records) || (errors !== null && !Array.isArray(errors))) return undefined
+  return { records, errors: errors ?? [] }
+}
+
+const unreadRouting = (what: string): SubdomainRouting => ({
+  state: 'unread',
+  why: `Cloudflare's answer about them ${what}, so whether they are there is not known`,
+})
+
+function judgeSubdomainRouting(answer: unknown): SubdomainRouting {
+  const read = readRoutingDns(answer)
+  if (!read) return unreadRouting('is in a shape this does not read')
+
+  const hasMx = read.records.some((r) => r.type === 'MX')
+  // A plain array says nothing of what is missing: an MX in it is taken as before.
+  if (read.errors === undefined) return hasMx ? { state: 'there' } : { state: 'missing', codes: [] }
+
+  if (read.errors.length === 0)
+    return hasMx ? { state: 'there' } : unreadRouting('names no MX record')
+  const codes = [...new Set(read.errors.map((e) => String(e.code ?? 'an unnamed error')))]
+  const missing = read.errors.some((e) => e.missing || String(e.code).endsWith('.missing'))
+  return missing ? { state: 'missing', codes } : unreadRouting(`reports ${codes.join(', ')}`)
+}
+
+/**
+ * Whether a subdomain has its routing records. Some API versions only expose
+ * subdomain enrollment by POST and answer 404 here, which needs them too.
+ */
+async function readSubdomainRouting(
   token: string,
   zoneId: string,
   domain: string,
   OPTS: CfOptions,
-): Promise<boolean> {
+): Promise<SubdomainRouting> {
   try {
-    const dns = await cf<Array<Record<string, unknown>>>(
+    const answer = await cf<unknown>(
       token,
       'GET',
       `/zones/${zoneId}/email/routing/dns?subdomain=${encodeURIComponent(domain)}`,
       undefined,
       OPTS,
     )
-    return !(Array.isArray(dns) && dns.some((r) => r.type === 'MX'))
+    return judgeSubdomainRouting(answer)
   } catch (err) {
-    if (err instanceof CfError && err.status === 404) return true
+    if (err instanceof CfError && err.status === 404) return { state: 'missing', codes: [] }
     throw err
   }
 }
@@ -423,7 +469,7 @@ export interface SendingDnsReading {
 }
 
 /**
- * Read one Sending DNS record.
+ * Read one DNS record of a Sending or a Routing answer.
  *
  * The API is beta and its field names have moved, so this reads defensively,
  * but the defensiveness stops at the LABEL. `type` and `name` fall back to
@@ -630,7 +676,13 @@ export const cloudflareEmailModule = defineModule({
       // first via the subdomain query param.
       const zone = await cf<{ name: string }>(token, 'GET', `/zones/${zoneId}`, undefined, OPTS)
       if (domain !== zone.name) {
-        if (await subdomainLacksRouting(token, zoneId, domain, OPTS)) {
+        const records = await readSubdomainRouting(token, zoneId, domain, OPTS)
+        // Asked for where the answer is not read, as every apply did before it was:
+        // leaving out records that are not there loses mail.
+        if (records.state !== 'there') {
+          if (records.state === 'unread') {
+            console.log(`  ⚠ Routing records for ${domain}: ${records.why}`)
+          }
           await cf(token, 'POST', `/zones/${zoneId}/email/routing/dns`, { name: domain }, OPTS)
           console.log(`  Routing: provisioned DNS for subdomain ${domain}`)
         } else {
@@ -640,17 +692,23 @@ export const cloudflareEmailModule = defineModule({
 
       // Routing DNS status for the domain
       try {
-        const routingDns = await cf<Array<Record<string, unknown>>>(
+        const answer = await cf<unknown>(
           token,
           'GET',
           `/zones/${zoneId}/email/routing/dns${domain !== zone.name ? `?subdomain=${encodeURIComponent(domain)}` : ''}`,
           undefined,
           OPTS,
         )
-        for (const r of routingDns ?? []) {
-          dnsStatus[`${String(r.type ?? 'record')} ${String(r.name ?? domain)}`] = String(
-            r.status ?? 'unknown',
-          )
+        const read = readRoutingDns(answer)
+        // A record with no status is not one that is waiting, and what the
+        // sending side said of the same record stands.
+        for (const record of read?.records ?? []) {
+          const { key, status } = readSendingDnsRecord(record, domain)
+          if (status !== null) dnsStatus[key] = status
+          else dnsStatus[key] ??= UNREPORTED
+        }
+        for (const { missing } of read?.errors ?? []) {
+          if (missing) dnsStatus[readSendingDnsRecord(missing, domain).key] = 'missing'
         }
       } catch {
         // status endpoint variance: non-fatal
@@ -921,11 +979,16 @@ export const cloudflareEmailModule = defineModule({
       const zone = await cf<{ name: string }>(token, 'GET', `/zones/${zoneId}`, undefined, OPTS)
       if (domain !== zone.name) {
         const what = `routing records for ${domain}`
-        steps.push(
-          (await subdomainLacksRouting(token, zoneId, domain, OPTS))
-            ? { action: 'create', what }
-            : { action: 'keep', what, why: 'already there' },
-        )
+        const records = await readSubdomainRouting(token, zoneId, domain, OPTS)
+        if (records.state === 'there') steps.push({ action: 'keep', what, why: 'already there' })
+        else if (records.state === 'unread') {
+          steps.push({ action: 'unknown', what, why: `${records.why}; an apply asks for them` })
+        } else {
+          const why = records.codes.length
+            ? `Cloudflare reports ${records.codes.join(', ')}`
+            : undefined
+          steps.push({ action: 'create', what, ...(why ? { why } : {}) })
+        }
       }
 
       for (const email of forwardTargets(config)) {
