@@ -9,8 +9,11 @@ import { lifecycleBody, r2Module } from './index'
  * These drive the REAL apply/destroy against a stubbed `globalThis.fetch`, so
  * what is asserted is what reached the API: a converge that creates nothing
  * when the bucket is already there, a create when it is not, the scope hint on
- * a 10000, and a destroy that reports rather than throws.
+ * a 10000, and a destroy that says when the bucket is still there.
  */
+
+/** What the engine reads to let an ephemeral apply go on past a delete that failed. */
+const LEFT_STANDING = Symbol.for('zbc.destroy.leftStanding')
 
 interface RecordedCall {
   method: string
@@ -103,6 +106,13 @@ describe('apply converges', () => {
   })
 })
 
+const refused = (status: number, code: number, message: string) => ({
+  override: (method: string): [unknown, number] | undefined =>
+    method === 'DELETE'
+      ? [{ success: false, result: null, errors: [{ code, message }] }, status]
+      : undefined,
+})
+
 describe('destroy', () => {
   test('deletes the bucket', async () => {
     const calls = installFetchStub({ buckets: ['proj-prod'] })
@@ -113,18 +123,33 @@ describe('destroy', () => {
     expect(deletes[0]!.path).toBe('/client/v4/accounts/acct-1/r2/buckets/proj-prod')
   })
 
-  test('an absent (or non-empty) bucket is reported, not thrown', async () => {
-    // A throw here would abort the rest of a `zbc destroy`, and the most common
-    // cause (a bucket that still has objects) is something an operator has to
-    // read about rather than have retried.
-    installFetchStub({
-      override: (method) =>
-        method === 'DELETE'
-          ? [{ success: false, result: null, errors: [{ code: 10006, message: 'not found' }] }, 404]
-          : undefined,
-    })
+  const thrown = () =>
+    r2Module.destroy!(config(), CTX).then(
+      () => undefined,
+      (e: Error) => e,
+    )
 
-    expect(await r2Module.destroy!(config(), CTX)).toBeUndefined()
+  test('a bucket that is already gone is a success', async () => {
+    installFetchStub(refused(404, 10006, 'The specified bucket does not exist.'))
+    expect(await thrown()).toBeUndefined()
+  })
+
+  test.each([
+    ['a non-empty bucket', 409, 10008, 'The bucket you tried to delete is not empty'],
+    ['a rejected token', 403, 10000, 'Authentication error'],
+    ['a server error', 500, 10001, 'internal'],
+  ])('%s is a failed destroy, and says the bucket stands', async (_what, status, code, message) => {
+    installFetchStub(refused(status, code, message))
+    const error = await thrown()
+    expect(error?.message).toContain('Bucket "proj-prod" was not deleted')
+    expect((error as never)?.[LEFT_STANDING]).toBe(true)
+  })
+
+  test('a network failure is a failed destroy', async () => {
+    globalThis.fetch = (async () => {
+      throw new Error('ECONNRESET')
+    }) as unknown as typeof fetch
+    expect((await thrown())?.message).toContain('ECONNRESET')
   })
 })
 

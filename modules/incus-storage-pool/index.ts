@@ -20,6 +20,9 @@ import { defineModule } from '../../src/define-module'
 const run = (cmd: string, timeout?: number) =>
   execSync(cmd, {
     stdio: ['pipe', 'pipe', 'pipe'],
+    // Passed, not inherited: under Bun an inherited one is the environment the
+    // process started with, and a test's stand-in `sudo` would be skipped.
+    env: process.env,
     timeout,
     maxBuffer: 16 * 1024 * 1024,
   }).toString()
@@ -149,7 +152,19 @@ export const incusStoragePoolModule = defineModule({
   },
   destroy: async (config) => {
     const { code, out } = runStatus('sudo incus storage list --format json')
-    if (code !== 0 || !poolExists(out, config.name)) return
+    if (code !== 0) {
+      // A listing that failed says nothing about whether the pool is there.
+      throw Object.assign(
+        new Error(
+          `Pool "${config.name}" was not deleted: incus storage list failed: ${out.trim()}`,
+        ),
+        { [Symbol.for('zbc.destroy.leftStanding')]: true },
+      )
+    }
+    if (!poolExists(out, config.name)) {
+      console.log(`  pool ${config.name} is already gone`)
+      return
+    }
     run(`sudo incus storage delete ${config.name}`)
     console.log(`  pool ${config.name} deleted`)
   },

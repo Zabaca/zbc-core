@@ -1,9 +1,10 @@
 import type { z } from 'zod'
-import { ensureApplyContext } from './context'
+import { ensureApplyContext, handlesLeftStanding, isLeftStanding } from './context'
 import type {
   ActionDeclaration,
   ApplyFn,
   BoundAction,
+  BoundDestroyFn,
   DestroyFn,
   InstanceOptions,
   ModuleDefinition,
@@ -56,6 +57,27 @@ export function legacyConfigEphemeral(moduleName: string, config: unknown): bool
     config !== null &&
     (config as Record<string, unknown>).ephemeral === true
   )
+}
+
+/**
+ * The destroy of an ephemeral instance, for a CLI older than this file
+ * ([ADR-0028](../../../../../docs/adr/0028-a-destroy-says-what-it-left-standing.md)).
+ *
+ * Such a CLI calls it before every apply with nothing around the call, so a
+ * delete the module says it could not make would now fail an apply that used to
+ * go ahead. Its context carries no mark, and the error is printed instead. The
+ * same CLI's `zbc destroy` of this instance therefore still reports it
+ * destroyed, as it did before; every other instance's error goes through.
+ */
+function tolerateLeftStanding<TConfig>(destroy: BoundDestroyFn<TConfig>): BoundDestroyFn<TConfig> {
+  return async (config, ctx) => {
+    try {
+      await destroy(config, ctx)
+    } catch (err) {
+      if (handlesLeftStanding(ctx) || !isLeftStanding(err)) throw err
+      console.log(`  ⚠ ${err.message}`)
+    }
+  }
 }
 
 function bindActions<TConfig>(
@@ -122,7 +144,9 @@ export function defineModule<TConfig extends z.ZodType, TOutputs extends z.ZodTy
         // a targeted destroy rather than skip it.
         _definition: (retain
           ? { ...definition, destroy: undefined }
-          : definition) as ModuleDefinition<any, TOutputs>,
+          : ephemeral && definition.destroy
+            ? { ...definition, destroy: tolerateLeftStanding(definition.destroy) }
+            : definition) as ModuleDefinition<any, TOutputs>,
       }
     },
   }

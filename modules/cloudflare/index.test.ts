@@ -82,6 +82,16 @@ for arg in "$@"; do
   prev="$arg"
 done
 
+if [ "$1" = "delete" ] && [ -n "$STUB_DELETE_WARNS" ]; then
+  printf '%s\\n' "$STUB_DELETE_WARNS" >&2
+  exit 0
+fi
+
+if [ "$1" = "delete" ] && [ -n "$STUB_DELETE_SAYS" ]; then
+  printf '%s\\n' "$STUB_DELETE_SAYS" >&2
+  exit 1
+fi
+
 if [ "$1" = "deploy" ] && [ -n "$flag_help" ]; then
   printf 'wrangler deploy [PATH]\n'
   printf '      --var  A key-value pair to be injected into the script as a variable\n'
@@ -281,6 +291,7 @@ async function runDestroy(opts: {
   secrets?: Record<string, string>
   bareSecrets?: Record<string, string>
   imports?: Record<string, unknown>
+  files?: Record<string, string>
 }): Promise<{ error?: Error; calls: WranglerCall[] }> {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cf-stub-'))
   createdRoots.push(root)
@@ -289,6 +300,10 @@ async function runDestroy(opts: {
   const stubPath = path.join(binDir, 'wrangler')
   fs.writeFileSync(stubPath, STUB_WRANGLER, { mode: 0o755 })
   fs.chmodSync(stubPath, 0o755)
+
+  for (const [file, text] of Object.entries(opts.files ?? {})) {
+    fs.writeFileSync(path.join(root, file), text)
+  }
 
   const logPath = path.join(root, 'calls.log')
   process.env.STUB_LOG = logPath
@@ -1192,6 +1207,171 @@ describe('cloudflare destroy: the same credential rule as apply', () => {
     const { error, calls } = await runDestroy({ bareSecrets: {} })
     expect(error?.message).toContain('CLOUDFLARE_API_TOKEN')
     expect(calls).toHaveLength(0)
+  })
+})
+
+const refusal = (code: number, text: string) =>
+  `A request to the Cloudflare API (/accounts/acct-1/workers/services/w) failed.\n\n  ${text} [code: ${code}]`
+
+/**
+ * What wrangler 4.110.0 to 4.123.0 print when the token cannot list KV
+ * namespaces. The Worker is deleted FIRST; the listing that looks for a
+ * leftover Workers Sites namespace then fails the command.
+ */
+const KV_AFTER_DELETE = [
+  '⛅️ wrangler 4.110.0',
+  '────────────────────',
+  '',
+  'Getting User settings...',
+  "👋 You are logged in with an Account API Token, associated with the account owner@example.com's Account.",
+  '',
+  '\u001b[31m✘ \u001b[41;31m[\u001b[41;97mERROR\u001b[41;31m]\u001b[0m \u001b[1mA request to the Cloudflare API (/accounts/acct-1/storage/kv/namespaces) failed.\u001b[0m',
+  '',
+  '  Authentication error [code: 10000]',
+  '',
+  '',
+  '🪵  Logs were written to "/home/runner/.config/.wrangler/logs/wrangler-x.log"',
+].join('\n')
+
+/** Cloudflare's answer to "is there a Worker of this name"; records what was asked. */
+function worker(status: number, code?: number): string[] {
+  const asked: string[] = []
+  globalThis.fetch = (async (input: string | URL | Request) => {
+    asked.push(new URL(input instanceof Request ? input.url : input.toString()).pathname)
+    const ok = status < 300
+    return new Response(
+      JSON.stringify({
+        success: ok,
+        errors: ok ? [] : [{ code, message: `stub ${code}` }],
+        result: ok ? {} : null,
+      }),
+      { status },
+    )
+  }) as typeof fetch
+  return asked
+}
+
+describe('cloudflare destroy: a failed `wrangler delete` is checked against Cloudflare', () => {
+  const realFetch = globalThis.fetch
+  afterEach(() => {
+    globalThis.fetch = realFetch
+    delete process.env.STUB_DELETE_SAYS
+  })
+
+  async function destroy(opts: Parameters<typeof runDestroy>[0] = {}) {
+    process.env.STUB_DELETE_SAYS = KV_AFTER_DELETE
+    const lines: string[] = []
+    const log = console.log
+    console.log = (...args: unknown[]) => void lines.push(args.join(' '))
+    try {
+      const { error } = await runDestroy(opts)
+      return { error, log: lines.join('\n') }
+    } finally {
+      console.log = log
+    }
+  }
+
+  const SERVICES = '/client/v4/accounts/acct-1/workers/services/'
+
+  test('a Worker Cloudflare no longer has is gone, and what wrangler said is printed', async () => {
+    const asked = worker(404, 10090)
+    const { error, log } = await destroy({ config: { workerName: 'app-pr-7' } })
+
+    expect(error).toBeUndefined()
+    expect(asked).toEqual([`${SERVICES}app-pr-7`])
+    expect(log).toContain('Worker "app-pr-7" is gone')
+    expect(log).toContain('storage/kv/namespaces')
+  })
+
+  test('a Worker Cloudflare still has is standing', async () => {
+    worker(200)
+    const { error } = await destroy({ config: { workerName: 'app-pr-7' } })
+
+    expect(error?.message).toContain('Worker was not deleted: Cloudflare still has "app-pr-7"')
+    expect((error as never)?.[Symbol.for('zbc.destroy.leftStanding')]).toBe(true)
+  })
+
+  test('a lookup that fails is standing, and says the lookup failed', async () => {
+    worker(403, 10000)
+    const { error } = await destroy({ config: { workerName: 'app-pr-7' } })
+
+    expect(error?.message).toContain('asking Cloudflare whether "app-pr-7" exists failed')
+    expect(error?.message).toContain('10000')
+    expect((error as never)?.[Symbol.for('zbc.destroy.leftStanding')]).toBe(true)
+  })
+
+  test.each([
+    ['wrangler.jsonc', '{ // c\n  "name": "app",\n}', undefined, 'app'],
+    ['wrangler.jsonc', '{ "name": "app" }', 'preview', 'app-preview'],
+    [
+      'wrangler.json',
+      '{ "name": "app", "env": { "preview": { "name": "pre" } } }',
+      'preview',
+      'pre',
+    ],
+    ['wrangler.toml', 'name = "app"\n[env.preview]\nvars = {}\n', 'preview', 'app-preview'],
+  ])('with no workerName the name is read from %s', async (file, text, wranglerEnv, name) => {
+    const asked = worker(404, 10007)
+    const { error } = await destroy({ files: { [file]: text }, config: { wranglerEnv } })
+
+    expect(error).toBeUndefined()
+    expect(asked).toEqual([`${SERVICES}${name}`])
+  })
+
+  test('with no name to ask with, it is standing and nothing is asked', async () => {
+    const asked = worker(404, 10090)
+    const { error } = await destroy()
+
+    expect(error?.message).toContain('no name for it could be read')
+    expect(asked).toEqual([])
+  })
+
+  test('a warning from a delete that worked is passed on, and containers are named', async () => {
+    process.env.STUB_DELETE_WARNS =
+      '▲ [WARNING] Something outlives this Worker.\n\n  Remove it by hand.'
+    const lines: string[] = []
+    const log = console.log
+    console.log = (...args: unknown[]) => void lines.push(args.join(' '))
+    try {
+      const { error } = await runDestroy({
+        files: { 'wrangler.jsonc': '{ "name": "app", "containers": [{ "class_name": "C" }] }' },
+      })
+      expect(error).toBeUndefined()
+    } finally {
+      console.log = log
+      delete process.env.STUB_DELETE_WARNS
+    }
+    const said = lines.join('\n')
+    expect(said).toContain('Something outlives this Worker.')
+    expect(said).toContain('Remove it by hand.')
+    expect(said).toContain('wrangler containers delete')
+  })
+})
+
+describe('cloudflare destroy: gone is not the same as not deleted', () => {
+  afterEach(() => {
+    delete process.env.STUB_DELETE_SAYS
+  })
+
+  test.each([
+    [10007, 'This Worker does not exist on your account.'],
+    [10090, 'workers.api.error.service_not_found'],
+  ])('a Worker wrangler reports as absent (%d) is already gone', async (code, text) => {
+    process.env.STUB_DELETE_SAYS = refusal(code, text)
+    const { error, calls } = await runDestroy({})
+    expect(calls[0]?.argv[0]).toBe('delete')
+    expect(error).toBeUndefined()
+  })
+
+  test.each([
+    ['a rejected token', refusal(10000, 'Authentication error')],
+    ['a network failure', 'fetch failed: ECONNRESET'],
+  ])('%s is a failed destroy, and says the Worker stands', async (_what, output) => {
+    process.env.STUB_DELETE_SAYS = output
+    const { error } = await runDestroy({})
+    expect(error?.message).toContain('Worker was not deleted')
+    expect(error?.message).toContain(output.split('\n')[0]!)
+    expect((error as never)?.[Symbol.for('zbc.destroy.leftStanding')]).toBe(true)
   })
 })
 

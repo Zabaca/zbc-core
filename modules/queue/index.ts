@@ -289,10 +289,9 @@ export const queueModule = defineModule({
    * Remove the subscriptions this instance names, on its own queue, and leave
    * the queue: messages may be waiting in it, and a queue is cheap to keep.
    *
-   * A failed delete THROWS. It is not the bucket case `r2` reports and moves
-   * past (a non-empty bucket is the ordinary outcome there); a subscription
-   * left standing keeps publishing into a queue somebody believes was torn
-   * down, so a destroy that reported it as done would be the lie.
+   * A failed delete THROWS, once every subscription has been tried: a
+   * subscription left standing keeps publishing into a queue somebody believes
+   * was torn down, so a destroy that reported it as done would be the lie.
    */
   async destroy(config, ctx) {
     const token = apiTokenFor(config.apiToken, ctx)
@@ -306,17 +305,25 @@ export const queueModule = defineModule({
       config.subscriptions.length > 0
         ? await listSubscriptions(token, config.accountId, queue.queue_id, OPTS)
         : []
+    const failed: string[] = []
     for (const wanted of config.subscriptions) {
       const found = findMine(existing, wanted.name, queue.queue_id)
       if (!found) continue
-      await cf(
-        token,
-        'DELETE',
-        `/accounts/${config.accountId}/event_subscriptions/subscriptions/${found.id}`,
-        undefined,
-        OPTS,
-      )
-      console.log(`  Deleted subscription "${wanted.name}"`)
+      try {
+        await cf(
+          token,
+          'DELETE',
+          `/accounts/${config.accountId}/event_subscriptions/subscriptions/${found.id}`,
+          undefined,
+          OPTS,
+        )
+        console.log(`  Deleted subscription "${wanted.name}"`)
+      } catch (err) {
+        failed.push(`subscription "${wanted.name}": ${(err as Error).message}`)
+      }
+    }
+    if (failed.length > 0) {
+      throw new Error(`Still subscribed to "${config.queueName}":\n  ${failed.join('\n  ')}`)
     }
     console.log(`  Queue "${config.queueName}" left in place (it may hold messages)`)
   },

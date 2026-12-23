@@ -4,6 +4,7 @@ import {
   type ApiTokenSource,
   apiTokenFor,
   apiTokenSchema,
+  CfError,
   cf,
   type CfOptions,
   tokenScopeHint,
@@ -168,9 +169,9 @@ export const r2Module = defineModule({
    * bucket and has no object purge, so this (and therefore an `ephemeral: true`
    * r2 instance, whose destroy+re-apply the engine drives) only comes out clean
    * for buckets whose objects the app itself removes, or that stay small enough
-   * to purge by hand. A refusal is logged, not thrown: it is the ordinary
-   * outcome for a bucket still holding data, and a `zbc destroy` that aborted
-   * there would strand every instance behind it.
+   * to purge by hand. A refusal throws, marked as left standing: `zbc destroy`
+   * reports it and carries on, and an ephemeral apply goes ahead over it
+   * (ADR-0028). A bucket that is not there is a success.
    */
   async destroy(config, ctx) {
     const apiToken = apiTokenFor(config.apiToken, ctx)
@@ -185,9 +186,16 @@ export const r2Module = defineModule({
       )
       console.log(`  Deleted bucket "${config.bucketName}"`)
     } catch (err) {
-      // Most common cause: bucket not empty (the API refuses). Surface it:
-      // silent skips here would strand storage.
-      console.log(`  Bucket delete skipped: ${(err as Error).message}`)
+      // 10006 is "no such bucket". A bare 404 is not enough: a wrong account
+      // id answers one too.
+      if (err instanceof CfError && err.has(10006)) {
+        console.log(`  Bucket "${config.bucketName}" is already gone`)
+        return
+      }
+      throw Object.assign(
+        new Error(`Bucket "${config.bucketName}" was not deleted: ${(err as Error).message}`),
+        { [Symbol.for('zbc.destroy.leftStanding')]: true },
+      )
     }
   },
 })

@@ -206,8 +206,19 @@ export const tursoModule = defineModule({
     try {
       await turso.databases.delete(config.dbName)
       console.log(`  Deleted database "${config.dbName}"`)
-    } catch {
-      console.log(`  Database "${config.dbName}" not found; skipping`)
+    } catch (err) {
+      // Gone is what the listing says, not what the delete's error says: the
+      // client's errors differ by version, and a listing that fails too (a
+      // rejected token, no network) proves nothing.
+      const listed = await turso.databases.list().catch(() => undefined)
+      if (listed && !listed.some((db) => db.name === config.dbName)) {
+        console.log(`  Database "${config.dbName}" is already gone`)
+        return
+      }
+      throw Object.assign(
+        new Error(`Database "${config.dbName}" was not deleted: ${(err as Error).message}`),
+        { [Symbol.for('zbc.destroy.leftStanding')]: true },
+      )
     }
   },
 })

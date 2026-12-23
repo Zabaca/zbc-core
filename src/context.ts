@@ -130,9 +130,32 @@ function describeType(value: unknown): string {
   return typeof value === 'object' ? 'an object' : `a ${typeof value}`
 }
 
+/**
+ * The mark on the error of a delete that was not made, on a resource that still
+ * stands ([ADR-0028](../../../../../docs/adr/0028-a-destroy-says-what-it-left-standing.md)).
+ * A module puts it on itself, inline, so that it needs nothing from the engine
+ * a project may hold an older copy of.
+ */
+const LEFT_STANDING = Symbol.for('zbc.destroy.leftStanding')
+/** The mark on a context from a CLI that knows what to do with `LEFT_STANDING`. */
+const HANDLES_LEFT_STANDING = Symbol.for('zbc.destroy.handlesLeftStanding')
+
+/** Whether `err` is a module saying its resource is still there. */
+export function isLeftStanding(err: unknown): err is Error {
+  return err instanceof Error && (err as unknown as Record<symbol, unknown>)[LEFT_STANDING] === true
+}
+
+/**
+ * Whether the CLI that built `ctx` clears an ephemeral instance past a delete
+ * left standing. One from before ADR-0028 lets the error fail the apply.
+ */
+export function handlesLeftStanding(ctx: ApplyContextInput): boolean {
+  return (ctx as unknown as Record<symbol, unknown>)[HANDLES_LEFT_STANDING] === true
+}
+
 /** The context the engine hands a module: the three fields plus the two rules. */
 export function createApplyContext(input: ApplyContextInput): ApplyContext {
-  return {
+  const context: ApplyContext = {
     secrets: input.secrets,
     imports: input.imports,
     projectRoot: input.projectRoot,
@@ -147,6 +170,7 @@ export function createApplyContext(input: ApplyContextInput): ApplyContext {
     },
     storeSecret: storeSecretOver(input),
   }
+  return Object.assign(context, { [HANDLES_LEFT_STANDING]: true })
 }
 
 /** A secrets.yaml key: what sops, a shell and an env var can all spell. */

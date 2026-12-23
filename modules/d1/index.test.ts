@@ -219,7 +219,7 @@ describe('destroy', () => {
     expect(calls.filter((c) => c.method === 'DELETE')).toHaveLength(0)
   })
 
-  test('a lookup that FAILS still throws; only the delete itself is forgiven', async () => {
+  test('a lookup that FAILS throws, never reading as already gone', async () => {
     // Reporting "already gone" off the back of a 403 is the failure mode this
     // pins: the database is still there, and `zbc destroy` moved on.
     installFetchStub({
@@ -237,6 +237,35 @@ describe('destroy', () => {
     })
 
     expect(d1Module.destroy!(config(), ctx())).rejects.toThrow('Account → D1: Edit')
+  })
+})
+
+describe('a delete that fails', () => {
+  const refuse = (status: number, code: number, message: string) =>
+    installFetchStub({
+      databases: [['proj-prod', 'uuid-1']],
+      override: (method) =>
+        method === 'DELETE'
+          ? [{ success: false, result: null, errors: [{ code, message }] }, status]
+          : undefined,
+    })
+  const thrown = () =>
+    d1Module.destroy!(config(), ctx()).then(
+      () => undefined,
+      (e: Error) => e,
+    )
+
+  test('is a failed destroy, and says the database stands', async () => {
+    refuse(500, 7500, 'internal error')
+    const error = await thrown()
+    expect(error?.message).toContain('Database "proj-prod" was not deleted')
+    expect(error?.message).toContain('internal error')
+    expect((error as never)?.[Symbol.for('zbc.destroy.leftStanding')]).toBe(true)
+  })
+
+  test('a database that went between the listing and the delete is gone, not failed', async () => {
+    refuse(404, 7404, 'The database could not be found')
+    expect(await thrown()).toBeUndefined()
   })
 })
 

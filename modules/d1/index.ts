@@ -403,9 +403,8 @@ export const d1Module = defineModule({
     return { databaseName, databaseId }
   },
   /**
-   * Delete the database. An already-absent one is reported, not thrown: it is
-   * the ordinary outcome of a destroy that already ran, and a throw here would
-   * strand every instance behind it in a `zbc destroy`.
+   * Delete the database. An already-absent one is a success. A delete that
+   * fails throws, marked as left standing (ADR-0028).
    */
   async destroy(config, ctx) {
     const apiToken = apiTokenFor(config.apiToken, ctx)
@@ -432,7 +431,15 @@ export const d1Module = defineModule({
       )
       console.log(`  Deleted database "${databaseName}"`)
     } catch (err) {
-      console.log(`  Database delete skipped: ${(err as Error).message}`)
+      // 7404 is "no such database": gone between the listing and the delete.
+      if (err instanceof CfError && err.has(7404)) {
+        console.log(`  Database "${databaseName}" is already gone`)
+        return
+      }
+      throw Object.assign(
+        new Error(`Database "${databaseName}" was not deleted: ${(err as Error).message}`),
+        { [Symbol.for('zbc.destroy.leftStanding')]: true },
+      )
     }
   },
   /**

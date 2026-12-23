@@ -1,5 +1,14 @@
-import { describe, expect, test } from 'bun:test'
-import { certsToRequest, machineCount, machinesConverged, resolveFlyValue } from './index'
+import { afterEach, describe, expect, test } from 'bun:test'
+import * as fs from 'node:fs'
+import * as os from 'node:os'
+import * as path from 'node:path'
+import {
+  certsToRequest,
+  flyModule,
+  machineCount,
+  machinesConverged,
+  resolveFlyValue,
+} from './index'
 
 /**
  * The four sentences flyctl uses to say "the machines are up".
@@ -163,5 +172,55 @@ describe('machineCount', () => {
   test('a non-app process group is not mistaken for the app', () => {
     const withWorker = SCALE_SHOW + ' worker │ 7     │ shared │ 1    │ 512 MB │ sjc\n'
     expect(machineCount(withWorker)).toBe(1)
+  })
+})
+
+describe('destroy', () => {
+  const realPath = process.env.PATH
+  const roots: string[] = []
+  afterEach(() => {
+    process.env.PATH = realPath
+    for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true })
+  })
+
+  /** A `fly` of its own as the whole PATH, so no real app can be reached. */
+  async function destroy(exit: number, says: string): Promise<Error | undefined> {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'fly-stub-'))
+    roots.push(root)
+    fs.writeFileSync(
+      path.join(root, 'fly'),
+      `#!/bin/sh\nprintf '%s\\n' '${says}' >&2\nexit ${exit}\n`,
+      { mode: 0o755 },
+    )
+    process.env.PATH = root
+    return flyModule.destroy!(
+      flyModule.configSchema.parse({ workdir: '.', appName: 'proj-pr-7' }),
+      {
+        secrets: { FLY_API_TOKEN: 'tok' },
+        imports: {},
+        projectRoot: root,
+      },
+    ).then(
+      () => undefined,
+      (e: Error) => e,
+    )
+  }
+
+  test('destroys the app', async () => {
+    expect(await destroy(0, 'Destroyed app proj-pr-7')).toBeUndefined()
+  })
+
+  test('an app flyctl cannot find is already gone', async () => {
+    expect(await destroy(1, 'Error: Could not find App "proj-pr-7"')).toBeUndefined()
+  })
+
+  test.each([
+    ['a rejected token', 'Error: unauthorized'],
+    ['a network failure', 'Error: connection reset by peer'],
+  ])('%s is a failed destroy, and says the app stands', async (_what, output) => {
+    const error = await destroy(1, output)
+    expect(error?.message).toContain('Fly app proj-pr-7 was not destroyed')
+    expect(error?.message).toContain(output)
+    expect((error as never)?.[Symbol.for('zbc.destroy.leftStanding')]).toBe(true)
   })
 })

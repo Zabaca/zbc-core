@@ -978,6 +978,76 @@ async function workerDomains<T>(
   return body.result as T
 }
 
+/**
+ * The wrangler config in `workdir`, in the order wrangler looks for it, or
+ * undefined when there is none or it cannot be read.
+ */
+function wranglerConfigOf(workdir: string): Record<string, any> | undefined {
+  for (const file of ['wrangler.json', 'wrangler.jsonc', 'wrangler.toml']) {
+    const full = path.join(workdir, file)
+    if (!fs.existsSync(full)) continue
+    try {
+      const text = fs.readFileSync(full, 'utf8')
+      return (
+        file.endsWith('.toml')
+          ? Bun.TOML.parse(text)
+          : JSON.parse(stripTrailingCommas(stripJsoncComments(text)))
+      ) as Record<string, any>
+    } catch {
+      return undefined
+    }
+  }
+  return undefined
+}
+
+/**
+ * The script `wrangler delete` was aimed at: `--name` when the instance gives
+ * one, else what the config calls the Worker in this environment.
+ */
+function scriptNameOf(
+  wranglerConfig: Record<string, any> | undefined,
+  workerName: string | undefined,
+  wranglerEnv: string | undefined,
+): string | undefined {
+  if (workerName) return workerName
+  const own = wranglerEnv ? wranglerConfig?.env?.[wranglerEnv]?.name : undefined
+  if (typeof own === 'string') return own
+  const name = wranglerConfig?.name
+  if (typeof name !== 'string') return undefined
+  // With `legacy_env = false` an environment is part of one service.
+  return wranglerEnv && wranglerConfig?.legacy_env !== false ? `${name}-${wranglerEnv}` : name
+}
+
+/** Whether Cloudflare has a Worker of this name. Throws when it will not say. */
+async function workerExists(apiToken: string, accountId: string, script: string): Promise<boolean> {
+  const res = await fetch(
+    `https://api.cloudflare.com/client/v4/accounts/${accountId}/workers/services/${encodeURIComponent(script)}`,
+    { headers: { Authorization: `Bearer ${apiToken}` } },
+  )
+  const body = (await res.json().catch(() => null)) as {
+    success?: boolean
+    errors?: Array<{ code?: number; message?: string }>
+  } | null
+  if (res.ok && body?.success) return true
+  // The two "no such Worker" codes. A bare 404 is not enough.
+  if (body?.errors?.some((e) => e.code === 10007 || e.code === 10090)) return false
+  const said = (body?.errors ?? []).map((e) => `${e.code ?? ''} ${e.message ?? ''}`.trim())
+  throw new Error(`HTTP ${res.status}${said.length ? `: ${said.join('; ')}` : ''}`)
+}
+
+/** wrangler's warning blocks in what a command printed. */
+function warningsOf(output: string): string[] {
+  const found: string[] = []
+  let inside = false
+  // oxlint-disable-next-line no-control-regex
+  for (const line of output.replace(/\u001b\[[0-9;]*m/g, '').split('\n')) {
+    if (/\[WARNING\]|^\s*⚠/.test(line)) inside = true
+    else if (line.trim() !== '' && !/^\s/.test(line)) inside = false
+    if (inside && line.trim() !== '') found.push(line)
+  }
+  return found
+}
+
 export const cloudflareModule = defineModule({
   name: 'cloudflare',
   configSchema: z.object({
@@ -1574,21 +1644,64 @@ export const cloudflareModule = defineModule({
       CLOUDFLARE_ACCOUNT_ID: config.accountId,
     }
     const workdir = path.resolve(ctx.projectRoot, config.workdir)
-    // `wrangler delete` removes the Worker (and its DO/container). Non-fatal if
-    // already gone. --env / --name target the same worker `apply` deployed
-    // (named environment and/or per-PR preview name). Both flags together are
-    // safe HERE, unlike on the secret push: `getLegacyScriptName`, the helper
-    // that concatenates them, is called only by wrangler's `secret` family
-    // (`put`/`delete`/`list`/`bulk` and their `versions secret` twins; verified
-    // by reading wrangler 4.129.0's bundle), never by `deploy` or `delete`.
+    // `wrangler delete` removes the Worker and its Durable Objects. A container
+    // application is NOT removed with it: it keeps running until
+    // `wrangler containers delete`. --env / --name target the same worker
+    // `apply` deployed (named environment and/or per-PR preview name). Both
+    // flags together are safe HERE, unlike on the secret push:
+    // `getLegacyScriptName`, the helper that concatenates them, is called only
+    // by wrangler's `secret` family (`put`/`delete`/`list`/`bulk` and their
+    // `versions secret` twins; verified by reading wrangler 4.129.0's bundle),
+    // never by `deploy` or `delete`.
+    const deleteArgs = ['delete', '--force']
+    if (config.wranglerEnv) deleteArgs.push('--env', config.wranglerEnv)
+    if (config.workerName) deleteArgs.push('--name', config.workerName)
+    const wranglerConfig = wranglerConfigOf(workdir)
+
     try {
-      const deleteArgs = ['delete', '--force']
-      if (config.wranglerEnv) deleteArgs.push('--env', config.wranglerEnv)
-      if (config.workerName) deleteArgs.push('--name', config.workerName)
-      wrangler(workdir, deleteArgs, env)
+      for (const line of warningsOf(wrangler(workdir, deleteArgs, env))) console.log(line)
       console.log('  Deleted Worker')
     } catch (err) {
-      console.log(`  Worker delete skipped: ${(err as Error).message}`)
+      const said = (err as Error).message
+      // wrangler's two "no such Worker" codes (10090 is the answer for a
+      // service that was never deployed).
+      if (/\[code: (10007|10090)\]/.test(said)) {
+        console.log('  Worker is already gone')
+        return
+      }
+      // A failed command is not a Worker still there: wrangler before 4.129.0
+      // deletes it and THEN lists KV namespaces, which a token with no KV
+      // access cannot do. So Cloudflare is asked.
+      const standing = (why: string) =>
+        Object.assign(new Error(`Worker was not deleted${why}\n${said}`), {
+          [Symbol.for('zbc.destroy.leftStanding')]: true,
+        })
+      const script = scriptNameOf(wranglerConfig, config.workerName, config.wranglerEnv)
+      if (!script) {
+        throw standing(
+          ', as far as can be told: wrangler delete failed, and no name for it could be read from the wrangler config to ask Cloudflare with.',
+        )
+      }
+      let exists: boolean
+      try {
+        exists = await workerExists(apiToken, config.accountId, script)
+      } catch (lookup) {
+        throw standing(
+          `, as far as can be told: asking Cloudflare whether "${script}" exists failed (${(lookup as Error).message}).`,
+        )
+      }
+      if (exists) throw standing(`: Cloudflare still has "${script}".`)
+      console.log(
+        `  ⚠ Worker "${script}" is gone (Cloudflare no longer has it), though wrangler delete then failed:\n${said}`,
+      )
+    }
+
+    const block = config.wranglerEnv ? wranglerConfig?.env?.[config.wranglerEnv] : wranglerConfig
+    if (block?.containers?.length) {
+      console.log(
+        '  ⚠ A container application keeps running after its Worker is deleted: ' +
+          'find it with `wrangler containers list` and remove it with `wrangler containers delete <id>`',
+      )
     }
   },
 })

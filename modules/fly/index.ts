@@ -421,11 +421,24 @@ export const flyModule = defineModule({
     if (!appName) throw new Error('fly: no app name to destroy')
 
     // Destroying the app releases its machines AND its IPs, which matters,
-    // since a dedicated IPv4 keeps billing while it is allocated. Non-fatal if
-    // the app is already gone.
-    const { status } = fly(workdir, ['apps', 'destroy', appName, '--yes'], env, {
+    // since a dedicated IPv4 keeps billing while it is allocated.
+    const { status, out } = fly(workdir, ['apps', 'destroy', appName, '--yes'], env, {
       allowFailure: true,
     })
-    console.log(status === 0 ? `  Destroyed app ${appName}` : `  App ${appName} already gone`)
+    if (status === 0) {
+      console.log(`  Destroyed app ${appName}`)
+      return
+    }
+    // Only flyctl saying there is no such app counts as gone.
+    if (/could not find app\b|\bapp not found\b/i.test(out)) {
+      console.log(`  App ${appName} already gone`)
+      return
+    }
+    throw Object.assign(
+      new Error(
+        `Fly app ${appName} was not destroyed: fly apps destroy failed (exit ${status}):\n${out.trim()}`,
+      ),
+      { [Symbol.for('zbc.destroy.leftStanding')]: true },
+    )
   },
 })

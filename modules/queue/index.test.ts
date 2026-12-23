@@ -343,6 +343,36 @@ describe('destroy', () => {
   })
 })
 
+describe('destroy with more than one subscription', () => {
+  test('tries every one, and names each that still stands', async () => {
+    const w = world({
+      queues: [{ queue_id: 'q-live', queue_name: 'northfield-delivery' }],
+      subscriptions: ['one', 'two', 'three'].map((name) => ({
+        id: `sub-${name}`,
+        name,
+        destination: { queue_id: 'q-live' },
+      })),
+      override: (method, path) =>
+        method === 'DELETE' && !path.endsWith('/sub-two')
+          ? [{ success: false, result: null, errors: [{ code: 10013, message: 'internal' }] }, 500]
+          : undefined,
+    })
+    installFetch(w)
+    const error = await queueModule.destroy!(
+      config({ subscriptions: ['one', 'two', 'three'].map((name) => ({ ...SENDING, name })) }),
+      CTX,
+    ).then(
+      () => undefined,
+      (e: Error) => e,
+    )
+
+    expect(w.calls.filter((c) => c.method === 'DELETE')).toHaveLength(3)
+    expect(error?.message).toContain('"one"')
+    expect(error?.message).toContain('"three"')
+    expect(error?.message).not.toContain('"two"')
+  })
+})
+
 const listed = (over: Partial<ListedSubscription> = {}): ListedSubscription => ({
   id: 'sub-1',
   name: 'northfield-sending',
