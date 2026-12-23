@@ -4,7 +4,7 @@ import * as os from 'node:os'
 import { execSync, spawn, spawnSync } from 'node:child_process'
 import { z } from 'zod'
 import { defineModule } from '../../src/define-module'
-import type { ApplyContext } from '../../src/types'
+import type { ApplyContext, PlanStep } from '../../src/types'
 
 /**
  * cloudflare: deploys a Cloudflare Worker (optionally with static assets, a
@@ -54,6 +54,25 @@ import type { ApplyContext } from '../../src/types'
  * instance's `imports`, or an output key that instance doesn't emit, is a hard
  * error naming both.
  */
+
+/** The config file bindings and zoned routes are patched into, or undefined. */
+const patchableConfigOf = (workdir: string): string | undefined =>
+  ['wrangler.jsonc', 'wrangler.json']
+    .map((file) => path.join(workdir, file))
+    .find((file) => fs.existsSync(file))
+
+const needsPatchableConfig = (workdir: string): string =>
+  `bindings, a \`routes\` entry that names its zone and pruneCustomDomains require a wrangler.jsonc/wrangler.json in ${workdir} (wrangler.toml is not supported)`
+
+const DEPLOY_CHECK_WITHOUT_ID =
+  'deployCheck is set but deployIdVar is not: the check looks for the deploy id in what the Worker answers, ' +
+  'and without deployIdVar no id is put in the Worker. Set deployIdVar to the var the Worker reports.'
+
+function readWranglerJson(file: string): Record<string, unknown> {
+  return JSON.parse(
+    stripTrailingCommas(stripJsoncComments(fs.readFileSync(file, 'utf8'))),
+  ) as Record<string, unknown>
+}
 
 /** Resolve the wrangler binary: prefer the package-local one, else `bunx`. */
 function resolveWrangler(workdir: string): { cmd: string; pre: string[] } {
@@ -1070,6 +1089,92 @@ function warningsOf(output: string): string[] {
   return found
 }
 
+// ── Reading what is deployed, for plan ────────────────────────────────────
+
+// This module imports no sibling, so the two helpers below repeat what
+// `cloudflare-api` does for the others: `zbc update` adds no missing module, and
+// a project that has only this one must still load it.
+
+/** Whether `err` says an output exists only after an apply. */
+const isUnknownOutput = (err: unknown): boolean =>
+  err instanceof Error &&
+  (err as unknown as Record<symbol, unknown>)[Symbol.for('zbc.plan.unknownOutput')] === true
+
+/** The token a plan reads with, chosen as `cloudflare-api`'s `planTokenFor` does. */
+function planTokenOf(
+  apiToken: { from: string; output: string } | undefined,
+  ctx: ApplyContext,
+): { token: string; standIn?: string } {
+  const given = process.env.CLOUDFLARE_PLAN_TOKEN || ctx.secrets.CLOUDFLARE_PLAN_TOKEN
+  if (given) return { token: given, standIn: 'CLOUDFLARE_PLAN_TOKEN' }
+  if (!apiToken) return { token: ctx.secret('CLOUDFLARE_API_TOKEN') }
+  try {
+    return { token: ctx.output(apiToken, 'apiToken') }
+  } catch (err) {
+    const atRest = ctx.secrets.CLOUDFLARE_API_TOKEN
+    if (!isUnknownOutput(err)) throw err
+    if (!atRest) {
+      throw new Error(
+        `${(err as Error).message}. To plan it, set CLOUDFLARE_PLAN_TOKEN to a token that can ` +
+          'only read: declare a `cloudflare-stored-token` instance with read permissions and run ' +
+          '`zbc run <env> <that instance> mint` (zbc docs, "A token for planning").',
+        { cause: err },
+      )
+    }
+    return { token: atRest, standIn: 'CLOUDFLARE_API_TOKEN' }
+  }
+}
+
+/** A GET of the Cloudflare API, for the reads wrangler makes on apply's behalf. */
+async function getResult<T>(apiToken: string, apiPath: string): Promise<T> {
+  const res = await fetch(`https://api.cloudflare.com/client/v4${apiPath}`, {
+    headers: { Authorization: `Bearer ${apiToken}` },
+  })
+  const body = (await res.json().catch(() => null)) as {
+    success?: boolean
+    result?: T
+    errors?: Array<{ code?: number; message?: string }>
+  } | null
+  if (!res.ok || !body?.success) {
+    const said = (body?.errors ?? []).map((e) => `${e.code ?? ''} ${e.message ?? ''}`.trim())
+    throw new Error(
+      `GET ${apiPath.split('?')[0]} answered ${res.status}${said.length ? `: ${said.join('; ')}` : ''}`,
+    )
+  }
+  return body.result as T
+}
+
+interface DeclaredRoute {
+  pattern: string
+  customDomain: boolean
+}
+
+/**
+ * The routes a deploy would ask for: the instance's, which replace the config's,
+ * else those of the block of the config the deploy reads (`routes` and `route`
+ * are inherited from the top level).
+ */
+function routesOfDeploy(
+  instanceRoutes: RouteEntry[],
+  wranglerConfig: Record<string, any> | undefined,
+  wranglerEnv: string | undefined,
+): DeclaredRoute[] {
+  if (instanceRoutes.length > 0) {
+    return instanceRoutes.map((entry) => ({
+      pattern: typeof entry === 'string' ? entry : entry.pattern,
+      customDomain: false,
+    }))
+  }
+  const own = wranglerEnv ? wranglerConfig?.env?.[wranglerEnv] : undefined
+  const block = own?.routes !== undefined || own?.route !== undefined ? own : wranglerConfig
+  const given: unknown[] = block?.routes ?? (block?.route === undefined ? [] : [block.route])
+  return given.map((route) => {
+    if (typeof route === 'string') return { pattern: route, customDomain: false }
+    const entry = route as { pattern: string; custom_domain?: boolean }
+    return { pattern: entry.pattern, customDomain: entry.custom_domain === true }
+  })
+}
+
 export const cloudflareModule = defineModule({
   name: 'cloudflare',
   configSchema: z.object({
@@ -1352,10 +1457,7 @@ export const cloudflareModule = defineModule({
       : ctx.secret('CLOUDFLARE_API_TOKEN')
 
     if (config.deployCheck && !config.deployIdVar) {
-      throw new Error(
-        'deployCheck is set but deployIdVar is not: the check looks for the deploy id in what the Worker answers, ' +
-          'and without deployIdVar no id is put in the Worker. Set deployIdVar to the var the Worker reports.',
-      )
+      throw new Error(DEPLOY_CHECK_WITHOUT_ID)
     }
     //    Read before anything runs, for the same reason as the token.
     const checkHeaders = Object.fromEntries(
@@ -1442,20 +1544,10 @@ export const cloudflareModule = defineModule({
     let declaredDomains: string[] | undefined
     const built = builtConfigOf(workdir, config.wranglerEnv)
     if (resolvedBindings.length > 0 || routesInConfig || config.pruneCustomDomains) {
-      const configPath =
-        built ??
-        ['wrangler.jsonc', 'wrangler.json']
-          .map((f) => path.join(workdir, f))
-          .find((f) => fs.existsSync(f))
-      if (!configPath) {
-        throw new Error(
-          `bindings, a \`routes\` entry that names its zone and pruneCustomDomains require a wrangler.jsonc/wrangler.json in ${config.workdir} (wrangler.toml is not supported)`,
-        )
-      }
+      const configPath = built ?? patchableConfigOf(workdir)
+      if (!configPath) throw new Error(needsPatchableConfig(config.workdir))
       builtConfig = built !== undefined
-      const parsed = JSON.parse(
-        stripTrailingCommas(stripJsoncComments(fs.readFileSync(configPath, 'utf8'))),
-      ) as Record<string, unknown>
+      const parsed = readWranglerJson(configPath)
       const blockEnv = builtConfig ? undefined : config.wranglerEnv
       if (config.pruneCustomDomains) {
         declaredDomains = declaredCustomDomains(parsed, blockEnv)
@@ -1650,6 +1742,242 @@ export const cloudflareModule = defineModule({
     }
 
     return { deployUrl, workerName, ...(deployId !== undefined ? { deployId } : {}) }
+  },
+  async plan(config, ctx) {
+    const token = planTokenOf(config.apiToken, ctx)
+    const steps: PlanStep[] = token.standIn
+      ? [{ action: 'keep', what: 'credential', why: `read with ${token.standIn}, not the apply's` }]
+      : []
+    const unknown = (what: string, why: string) => steps.push({ action: 'unknown', what, why })
+    /** A read that failed is reported, and the rest of the plan still made. */
+    const attempt = async (what: string, body: () => Promise<void>) => {
+      try {
+        await body()
+      } catch (err) {
+        unknown(what, (err as Error).message)
+      }
+    }
+    /** Resolve as apply would. A value only an apply produces is not a fault. */
+    const resolvable = <T>(what: string, resolve: () => T): T | undefined => {
+      try {
+        return resolve()
+      } catch (err) {
+        if (!isUnknownOutput(err)) throw err
+        unknown(what, (err as Error).message)
+        return undefined
+      }
+    }
+
+    // What apply refuses before it deploys anything.
+    if (config.deployCheck && !config.deployIdVar) throw new Error(DEPLOY_CHECK_WITHOUT_ID)
+    for (const [name, value] of Object.entries(config.deployCheck?.headers ?? {})) {
+      if (typeof value !== 'string') {
+        ctx.secret(value.secret, { field: `deployCheck.headers.${name}` })
+      }
+    }
+    for (const entry of config.workerVars) {
+      const name = typeof entry === 'string' ? entry : entry.name
+      resolvable(`var ${name}`, () => resolveWorkerValue(entry, ctx, 'workerVars'))
+    }
+    // A secret's value is never shown, so whether it is known changes no line here.
+    const secretNames = config.workerSecrets.map((entry) => {
+      try {
+        return resolveWorkerValue(entry, ctx, 'workerSecrets').name
+      } catch (err) {
+        if (!isUnknownOutput(err)) throw err
+        return (entry as { name: string }).name
+      }
+    })
+    // A binding whose value is not known yet is still checked for a declaration.
+    const bindings: ResolvedBinding[] = [
+      ...config.r2Bindings.map(
+        (entry) =>
+          resolvable(`binding ${entry.binding}`, () => resolveR2Binding(entry, ctx)) ?? {
+            type: 'r2_buckets',
+            binding: entry.binding,
+            field: 'bucket_name',
+            label: 'r2Bindings',
+            value: '',
+          },
+      ),
+      ...config.bindings.map((entry) => {
+        const { type, binding, field } = entry
+        return (
+          resolvable(`binding ${type}.${binding}.${field}`, () => resolveBinding(entry, ctx)) ?? {
+            type,
+            binding,
+            field,
+            label: 'bindings',
+            value: '',
+          }
+        )
+      }),
+    ]
+    for (const entry of config.routes) {
+      try {
+        resolveRoute(entry, ctx)
+      } catch (err) {
+        // A route's zone comes from an import; its pattern is what is compared.
+        if (!isUnknownOutput(err)) throw err
+      }
+    }
+
+    // The config a deploy reads: the one a build wrote and pointed at, when
+    // there is one, else the package's own. An apply with `build` runs it first,
+    // and what it will write is not there to read.
+    const workdir = path.resolve(ctx.projectRoot, config.workdir)
+    const built = config.build ? undefined : builtConfigOf(workdir, config.wranglerEnv)
+    // A built config has its environment chosen already and no `env` blocks.
+    const blockEnv = built ? undefined : config.wranglerEnv
+    const wranglerConfig = built ? readWranglerJson(built) : wranglerConfigOf(workdir)
+    const zoned = config.routes.some((route) => typeof route !== 'string')
+    let parsed: Record<string, unknown> | undefined
+    if (bindings.length > 0 || zoned || config.pruneCustomDomains) {
+      const file = built ?? patchableConfigOf(workdir)
+      if (file) parsed = readWranglerJson(file)
+      else if (!config.build) throw new Error(needsPatchableConfig(config.workdir))
+    }
+    const declaredForPrune =
+      config.pruneCustomDomains && parsed && !config.build
+        ? declaredCustomDomains(parsed, blockEnv)
+        : undefined
+    if (parsed) patchBindings(parsed, bindings, blockEnv)
+
+    const name = scriptNameOf(wranglerConfig, config.workerName, blockEnv)
+    if (!name) {
+      throw new Error(
+        `the Worker's name can't be read: no wrangler config in ${config.workdir} names it, ` +
+          'and this instance sets no workerName',
+      )
+    }
+    if (config.build) {
+      steps.push({ action: 'keep', what: 'build', why: 'not run here; an apply runs it first' })
+    }
+
+    const exists = await workerExists(token.token, config.accountId, name)
+    const notCompared = 'code, vars, crons and Durable Object migrations are not compared'
+    steps.push(
+      exists
+        ? {
+            action: 'redeploy',
+            what: `Worker ${name}`,
+            why: `an apply always deploys it; ${notCompared}`,
+            every: true,
+          }
+        : { action: 'create', what: `Worker ${name}` },
+    )
+
+    const declared = routesOfDeploy(config.routes, wranglerConfig, blockEnv)
+    const patterns = declared.filter((each) => !each.customDomain).map((each) => each.pattern)
+    const hosts = declared.filter((each) => each.customDomain).map((each) => each.pattern)
+    const account = `/accounts/${config.accountId}`
+    const script = encodeURIComponent(name)
+
+    // Custom domains: wrangler attaches what is declared and detaches nothing.
+    const attached = new Set<string>()
+    const notBuilt = 'the build writes the config a deploy reads, and a plan runs no build'
+    if (config.build) unknown('routes and custom domains', notBuilt)
+    await attempt('custom domains', async () => {
+      if (config.build) return
+      if (hosts.length === 0 && !exists && !declaredForPrune) return
+      const live = await workerDomains<LiveCustomDomain[]>(token.token, config.accountId, 'GET')
+      for (const domain of live) {
+        if (domain.service === name) attached.add(domain.hostname.toLowerCase())
+      }
+      for (const host of hosts) {
+        const what = `custom domain ${host}`
+        const held = live.find((each) => each.hostname.toLowerCase() === host.toLowerCase())
+        if (!held) {
+          const why = 'wrangler takes the hostname over from any DNS record it has'
+          steps.push({ action: 'create', what, why })
+        } else if (held.service === name) {
+          steps.push({ action: 'keep', what, why: 'attached' })
+        } else {
+          steps.push({
+            action: 'change',
+            what,
+            from: `Worker ${held.service}`,
+            to: `Worker ${name}`,
+          })
+        }
+      }
+      const kept = new Set([...hosts, ...(declaredForPrune ?? [])].map((h) => h.toLowerCase()))
+      for (const domain of live) {
+        if (domain.service !== name || kept.has(domain.hostname.toLowerCase())) continue
+        const what = `custom domain ${domain.hostname}`
+        steps.push(
+          declaredForPrune
+            ? { action: 'delete', what, why: 'undeclared' }
+            : { action: 'keep', what, why: 'declared nowhere; pruneCustomDomains is off' },
+        )
+      }
+    })
+
+    // Zone routes: a deploy that declares any replaces the Worker's list.
+    await attempt('routes', async () => {
+      if (config.build) return
+      const live = exists
+        ? await getResult<Array<{ pattern: string }>>(
+            token.token,
+            `${account}/workers/services/${script}/environments/production/routes?show_zonename=true`,
+          )
+        : []
+      const held = live
+        .map((route) => route.pattern)
+        .filter((pattern) => !attached.has(pattern.toLowerCase()))
+      for (const pattern of patterns) {
+        steps.push(
+          held.includes(pattern)
+            ? { action: 'keep', what: `route ${pattern}`, why: 'live' }
+            : { action: 'create', what: `route ${pattern}` },
+        )
+      }
+      for (const pattern of held) {
+        if (patterns.includes(pattern)) continue
+        const what = `route ${pattern}`
+        steps.push(
+          patterns.length > 0
+            ? {
+                action: 'delete',
+                what,
+                why: 'wrangler replaces the list; a token without All Zones only adds',
+              }
+            : { action: 'keep', what, why: 'no routes are declared, so none are removed' },
+        )
+      }
+    })
+
+    // Secrets, by name: Cloudflare gives no value back to compare.
+    await attempt('secrets', async () => {
+      const live = exists
+        ? (
+            await getResult<Array<{ name: string }>>(
+              token.token,
+              `${account}/workers/scripts/${script}/secrets`,
+            )
+          ).map((secret) => secret.name)
+        : []
+      for (const secret of secretNames) {
+        const what = `secret ${secret}`
+        steps.push(
+          live.includes(secret)
+            ? {
+                action: 'change',
+                what,
+                why: "uploaded again; whether its value differs can't be told",
+                every: true,
+              }
+            : { action: 'create', what },
+        )
+      }
+      for (const secret of live) {
+        if (secretNames.includes(secret)) continue
+        const what = `secret ${secret}`
+        steps.push({ action: 'keep', what, why: 'declared nowhere; an apply leaves it' })
+      }
+    })
+
+    return { steps, outputs: { workerName: name } }
   },
   async destroy(config, ctx) {
     // Resolved exactly the way `apply` resolves it. The engine applies the

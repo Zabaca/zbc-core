@@ -1,5 +1,6 @@
 import { z } from 'zod'
 import { defineModule } from '../../src/define-module'
+import type { PlanStep } from '../../src/types'
 import {
   type ApiTokenSource,
   apiTokenFor,
@@ -9,6 +10,9 @@ import {
   type CfOptions,
   tokenScopeHint,
 } from '../cloudflare-api'
+// Reached through the namespace: an older `cloudflare-api` beside this module
+// then costs it the plan and not the apply, where a named import would not load.
+import * as cloudflareApi from '../cloudflare-api'
 
 /**
  * r2: provisions a Cloudflare R2 bucket via the REST API (turso-style:
@@ -62,6 +66,59 @@ export function lifecycleBody(rules: LifecycleRule[]): {
   }
 }
 
+const bucketsPath = (accountId: string) => `/accounts/${accountId}/r2/buckets`
+
+/** Whether the account has the bucket. Apply and plan both ask here. */
+async function bucketExists(
+  token: string,
+  config: { accountId: string; bucketName: string },
+  OPTS: CfOptions,
+): Promise<boolean> {
+  const listing = await cf<{ buckets: Array<{ name: string }> }>(
+    token,
+    'GET',
+    `${bucketsPath(config.accountId)}?per_page=1000`,
+    undefined,
+    OPTS,
+  )
+  return listing.buckets.some((b) => b.name === config.bucketName)
+}
+
+/** One lifecycle rule in words, whether it is declared or read from the bucket. */
+function describeLifecycle(rule: Record<string, any>): string {
+  const age = rule.deleteObjectsTransition?.condition
+  const parts = [`prefix "${rule.conditions?.prefix ?? ''}"`]
+  if (age?.type === 'Age') parts.push(`delete after ${age.maxAge / 86400}d`)
+  else if (age) parts.push(`delete ${JSON.stringify(age)}`)
+  if (rule.abortMultipartUploadsTransition) parts.push('aborts unfinished uploads')
+  if (rule.storageClassTransitions?.length) parts.push('moves storage class')
+  parts.push(rule.enabled === false ? 'off' : 'on')
+  return parts.join(', ')
+}
+
+/** What the PUT of the declared rules would do to the rules the bucket holds. */
+function lifecycleSteps(declared: LifecycleRule[], live: Array<Record<string, any>>): PlanStep[] {
+  const wanted = lifecycleBody(declared).rules as Array<Record<string, any>>
+  const steps: PlanStep[] = wanted.map((rule) => {
+    const what = `lifecycle rule ${rule.id}`
+    const held = live.find((each) => each.id === rule.id)
+    const to = describeLifecycle(rule)
+    if (!held) return { action: 'create', what, to }
+    const from = describeLifecycle(held)
+    return from === to ? { action: 'keep', what, why: to } : { action: 'change', what, from, to }
+  })
+  for (const rule of live) {
+    if (wanted.some((each) => each.id === rule.id)) continue
+    steps.push({
+      action: 'delete',
+      what: `lifecycle rule ${rule.id}`,
+      from: describeLifecycle(rule),
+      why: 'an apply writes the declared rules and no others',
+    })
+  }
+  return steps
+}
+
 export const r2Module = defineModule({
   name: 'r2',
   configSchema: z.object({
@@ -113,18 +170,9 @@ export const r2Module = defineModule({
   async apply(config, ctx) {
     const apiToken = apiTokenFor(config.apiToken, ctx)
     const OPTS = optsFor(config.apiToken)
-    const base = `/accounts/${config.accountId}/r2/buckets`
+    const base = bucketsPath(config.accountId)
 
-    const listing = await cf<{ buckets: Array<{ name: string }> }>(
-      apiToken,
-      'GET',
-      `${base}?per_page=1000`,
-      undefined,
-      OPTS,
-    )
-    const exists = listing.buckets.some((b) => b.name === config.bucketName)
-
-    if (exists) {
+    if (await bucketExists(apiToken, config, OPTS)) {
       console.log(`  Bucket "${config.bucketName}" already exists`)
     } else {
       await cf(
@@ -197,5 +245,30 @@ export const r2Module = defineModule({
         { [Symbol.for('zbc.destroy.leftStanding')]: true },
       )
     }
+  },
+  async plan(config, ctx) {
+    const read = cloudflareApi.planTokenFor(config.apiToken, ctx)
+    const OPTS = optsFor(config.apiToken)
+    const what = `bucket ${config.bucketName}`
+    const steps: PlanStep[] = cloudflareApi.standInStep(read)
+
+    if (!(await bucketExists(read.token, config, OPTS))) {
+      steps.push({ action: 'create', what })
+      steps.push(...lifecycleSteps(config.lifecycle ?? [], []))
+    } else {
+      steps.push({ action: 'keep', what, why: 'it exists' })
+      // An absent `lifecycle` leaves the bucket's rules as they are.
+      if (config.lifecycle) {
+        const live = await cf<{ rules?: Array<Record<string, any>> }>(
+          read.token,
+          'GET',
+          `${bucketsPath(config.accountId)}/${encodeURIComponent(config.bucketName)}/lifecycle`,
+          undefined,
+          OPTS,
+        )
+        steps.push(...lifecycleSteps(config.lifecycle, live.rules ?? []))
+      }
+    }
+    return { steps, outputs: { bucketName: config.bucketName } }
   },
 })

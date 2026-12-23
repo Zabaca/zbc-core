@@ -271,6 +271,22 @@ async function storeAndProve(
   await untilWorks(config, values)
 }
 
+/** Why an apply refuses a token whose keys are not all stored, or undefined. */
+function notMinted(config: Config, secrets: Record<string, string>): string | undefined {
+  const keys = Object.values(config.store).filter((key): key is string => Boolean(key))
+  const missing = keys.filter((key) => !secrets[key])
+  if (missing.length === 0) return undefined
+  return (
+    `token "${config.tokenName}" is not minted: ${missing.join(', ')} ${missing.length === 1 ? 'is' : 'are'} missing from secrets.yaml. ` +
+    'An apply does not mint it. Run `zbc run <env> <this instance> mint` and commit secrets.yaml.'
+  )
+}
+
+/** The plan of a token an apply would refuse. */
+const applyFails = (why: string) => ({
+  steps: [{ action: 'unknown' as const, what: 'an apply would fail', why }],
+})
+
 export const cloudflareStoredTokenModule = defineModule({
   name: 'cloudflare-stored-token',
   configSchema,
@@ -280,17 +296,34 @@ export const cloudflareStoredTokenModule = defineModule({
     tokenId: z.string(),
   }),
   async apply(config, ctx) {
-    const keys = Object.values(config.store).filter((key): key is string => Boolean(key))
-    const missing = keys.filter((key) => !ctx.secrets[key])
-    if (missing.length > 0) {
-      throw new Error(
-        `token "${config.tokenName}" is not minted: ${missing.join(', ')} ${missing.length === 1 ? 'is' : 'are'} missing from secrets.yaml. ` +
-          'An apply does not mint it. Run `zbc run <env> <this instance> mint` and commit secrets.yaml.',
-      )
-    }
+    const missing = notMinted(config, ctx.secrets)
+    if (missing) throw new Error(missing)
     const tokenId = await check(config, (key) => ctx.secret(key))
     console.log(`  Token "${config.tokenName}" (${tokenId}) works; not rolled`)
     return { tokenName: config.tokenName, tokenId }
+  },
+  /** An apply changes nothing here; it fails when the stored keys do not work. */
+  async plan(config, ctx) {
+    const what = `token "${config.tokenName}"`
+    const missing = notMinted(config, ctx.secrets)
+    if (missing) return applyFails(missing)
+    // Only the token's value can be proved by a read: S3 keys take an S3 call.
+    if (!config.store.tokenValue) {
+      return {
+        steps: [
+          { action: 'keep', what, why: 'an apply changes nothing; its S3 keys are not checked' },
+        ],
+      }
+    }
+    try {
+      const tokenId = await check(config, (key) => ctx.secret(key))
+      return {
+        steps: [{ action: 'keep', what, why: 'stored and working; an apply does not roll it' }],
+        outputs: { tokenName: config.tokenName, tokenId },
+      }
+    } catch (err) {
+      return applyFails((err as Error).message)
+    }
   },
   actions: {
     mint: {

@@ -26,4 +26,7 @@ export type {
   ActionFn,
   ActionDeclaration,
   BoundAction,
+  PlanFn,
+  PlanStep,
+  ModulePlan,
 } from './types'

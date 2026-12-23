@@ -5,6 +5,7 @@ import * as path from 'node:path'
 import { z } from 'zod'
 import { defineModule } from '../../src/define-module'
 import { guardMerged, type MainFolder, requireMergedSchema } from '../../src/merged'
+import type { PlanStep } from '../../src/types'
 import {
   type ApiTokenSource,
   apiTokenFor,
@@ -15,6 +16,9 @@ import {
   cfRaw,
   tokenScopeHint,
 } from '../cloudflare-api'
+// Reached through the namespace: an older `cloudflare-api` beside this module
+// then costs it the plan and not the apply, where a named import would not load.
+import * as cloudflareApi from '../cloudflare-api'
 
 /**
  * d1: provisions a Cloudflare D1 database via the REST API (r2-style:
@@ -155,6 +159,32 @@ function sqlFiles(folder: string): string[] {
 const alwaysRun = (name: string) => !name.startsWith('.')
 
 /**
+ * The one statement `zbc plan` lets out as a POST, matched byte for byte:
+ * change it here and in the engine's `read-only.ts` together.
+ */
+const LEDGER_SQL = 'SELECT name FROM d1_migrations ORDER BY id'
+
+/**
+ * The names wrangler's ledger holds, for a plan, through apply's own query so a
+ * statement that failed is not read as an empty ledger. A database that was
+ * never migrated has no table, which is a ledger with nothing in it.
+ */
+async function ledgerNames(
+  token: string,
+  accountId: string,
+  databaseId: string,
+  OPTS: CfOptions,
+): Promise<string[]> {
+  try {
+    const rows = await query(token, accountId, databaseId, LEDGER_SQL, OPTS)
+    return rows.map((row) => String(row.name))
+  } catch (err) {
+    if (/no such table: d1_migrations/i.test((err as Error).message)) return []
+    throw err
+  }
+}
+
+/**
  * Read wrangler's ledger back and throw unless every file in the folder has a
  * row. A row with no file is said, not thrown: an older checkout and a branch
  * that migrated a shared database both look like that.
@@ -175,13 +205,7 @@ async function proveApplied(opts: {
   const label = `d1 "${opts.databaseName}"`
   let rows: Array<Record<string, unknown>>
   try {
-    rows = await query(
-      opts.apiToken,
-      opts.accountId,
-      opts.databaseId,
-      'SELECT name FROM d1_migrations ORDER BY id',
-      opts.OPTS,
-    )
+    rows = await query(opts.apiToken, opts.accountId, opts.databaseId, LEDGER_SQL, opts.OPTS)
   } catch (err) {
     throw new Error(
       `${label}: wrangler reported success, and the ledger (d1_migrations) could not be read back, ` +
@@ -338,6 +362,35 @@ function applyMigrations(opts: {
   }
 }
 
+/** What an apply refuses before it calls anything, from what is on disk. */
+function refuseUnrunnable(
+  config: { wranglerWorkdir?: string; migrationsDir?: string },
+  projectRoot: string,
+): void {
+  if (config.wranglerWorkdir !== undefined) {
+    if (config.migrationsDir === undefined) {
+      throw new Error(
+        'wranglerWorkdir names the wrangler that runs migrationsDir, and this instance declares no migrationsDir: set it, or remove the key.',
+      )
+    }
+    const named = path.join(projectRoot, config.wranglerWorkdir, 'node_modules', '.bin', 'wrangler')
+    if (!fs.existsSync(named)) {
+      throw new Error(
+        `wranglerWorkdir "${config.wranglerWorkdir}" has no wrangler installed (${named}). ` +
+          'Install the project, or name the package that depends on wrangler.',
+      )
+    }
+  }
+  if (
+    config.migrationsDir !== undefined &&
+    !fs.existsSync(path.resolve(projectRoot, config.migrationsDir))
+  ) {
+    throw new Error(
+      `migrationsDir "${config.migrationsDir}" does not exist under the project root (${projectRoot})`,
+    )
+  }
+}
+
 export const d1Module = defineModule({
   name: 'd1',
   configSchema: z.object({
@@ -427,37 +480,9 @@ export const d1Module = defineModule({
     const OPTS = optsFor(config.apiToken)
     const { accountId, databaseName } = config
 
-    if (config.wranglerWorkdir !== undefined) {
-      if (config.migrationsDir === undefined) {
-        throw new Error(
-          'wranglerWorkdir names the wrangler that runs migrationsDir, and this instance declares no migrationsDir: set it, or remove the key.',
-        )
-      }
-      const named = path.join(
-        ctx.projectRoot,
-        config.wranglerWorkdir,
-        'node_modules',
-        '.bin',
-        'wrangler',
-      )
-      if (!fs.existsSync(named)) {
-        throw new Error(
-          `wranglerWorkdir "${config.wranglerWorkdir}" has no wrangler installed (${named}). ` +
-            'Install the project, or name the package that depends on wrangler.',
-        )
-      }
-    }
-
     // Checked before anything is called: a typo'd folder must not leave a
     // freshly created, empty database behind it.
-    if (
-      config.migrationsDir !== undefined &&
-      !fs.existsSync(path.resolve(ctx.projectRoot, config.migrationsDir))
-    ) {
-      throw new Error(
-        `migrationsDir "${config.migrationsDir}" does not exist under the project root (${ctx.projectRoot})`,
-      )
-    }
+    refuseUnrunnable(config, ctx.projectRoot)
 
     // Also before anything is called.
     const { migrationsDir } = config
@@ -553,6 +578,78 @@ export const d1Module = defineModule({
     }
 
     return { databaseName, databaseId }
+  },
+  /**
+   * Whether the database is there and which migrations its ledger lacks. The
+   * replayed DDL is not compared: what it would change is not readable.
+   */
+  async plan(config, ctx) {
+    const read = cloudflareApi.planTokenFor(config.apiToken, ctx)
+    const OPTS = optsFor(config.apiToken)
+    const { accountId, databaseName, migrationsDir } = config
+    refuseUnrunnable(config, ctx.projectRoot)
+    const folder =
+      migrationsDir === undefined ? undefined : path.resolve(ctx.projectRoot, migrationsDir)
+    // With no folder it refuses, and asks git nothing.
+    if (folder === undefined && config.requireMerged) {
+      guardMerged({
+        setting: config.requireMerged,
+        label: `d1 "${databaseName}"`,
+        database: databaseName,
+        projectRoot: ctx.projectRoot,
+        dir: undefined,
+        files: () => [],
+      })
+    }
+
+    const existing = (await listDatabases(read.token, accountId, OPTS)).find(
+      (d) => d.name === databaseName,
+    )
+    const steps: PlanStep[] = cloudflareApi.standInStep(read)
+    const what = `database ${databaseName}`
+    steps.push(existing ? { action: 'keep', what, why: 'it exists' } : { action: 'create', what })
+
+    if (folder !== undefined) {
+      try {
+        const ledger = existing ? await ledgerNames(read.token, accountId, existing.uuid, OPTS) : []
+        const files = sqlFiles(folder).filter(alwaysRun)
+        const pending = files.filter((file) => !ledger.includes(file))
+        for (const file of pending) {
+          steps.push({ action: 'create', what: `migration ${file}`, why: 'not in the ledger' })
+        }
+        if (pending.length > 0 && config.requireMerged) {
+          steps.push({
+            action: 'unknown',
+            what: 'whether they are merged',
+            why: 'requireMerged is on, and asking the main branch starts git, which a plan does not; an apply refuses any that are not',
+          })
+        }
+        const applied = files.length - pending.length
+        if (applied > 0) {
+          steps.push({ action: 'keep', what: `${applied} migration(s)`, why: 'in the ledger' })
+        }
+      } catch (err) {
+        steps.push({ action: 'unknown', what: 'migrations', why: (err as Error).message })
+      }
+    }
+
+    // Replayed by every apply. On a new database they all run.
+    const replayed = [
+      ...(config.statements.length > 0 ? [`${config.statements.length} statement(s)`] : []),
+      ...config.additiveColumns.map(({ table, column }) => `column ${table}.${column}`),
+    ]
+    for (const each of replayed) {
+      steps.push(
+        existing
+          ? { action: 'unknown', what: each, why: 'replayed by every apply; not compared' }
+          : { action: 'create', what: each, why: 'run on the new database' },
+      )
+    }
+
+    return {
+      steps,
+      outputs: { databaseName, ...(existing ? { databaseId: existing.uuid } : {}) },
+    }
   },
   /**
    * Delete the database. An already-absent one is a success. A delete that

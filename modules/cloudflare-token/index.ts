@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto'
 import { z } from 'zod'
 import { defineModule } from '../../src/define-module'
+import type { ApplyContext, PlanStep } from '../../src/types'
 import { CfError, cf } from '../cloudflare-api'
 
 /**
@@ -44,6 +45,9 @@ import { CfError, cf } from '../cloudflare-api'
  * from secrets.yaml rather than an import, so `resolveApiToken` does not apply
  * to it; only `cf` does.
  */
+
+/** How the engine marks "this output exists only after an apply" (ADR-0029). */
+const UNKNOWN_OUTPUT = Symbol.for('zbc.plan.unknownOutput')
 
 export interface PermissionGroup {
   id: string
@@ -171,14 +175,128 @@ export function readinessProbes(
     : [{ permission: 'token authentication', path: `/accounts/${accountId}/tokens/verify` }]
 }
 
+/** Every group a declared permission name denotes, and all the account offers. */
+async function resolveGroups(
+  rootToken: string,
+  config: { accountId: string; permissions: readonly string[] },
+): Promise<{ groups: PermissionGroup[]; available: PermissionGroup[] }> {
+  const available = await cf<PermissionGroup[]>(
+    rootToken,
+    'GET',
+    `/accounts/${config.accountId}/tokens/permission_groups`,
+  )
+  // A permission NAME can denote more than one group. Cloudflare publishes
+  // several of them twice ("Access: Apps and Policies Write" exists both
+  // account-scoped and zone-scoped), and `find` silently took whichever came
+  // first in the API's ordering. That produced a token holding the permission
+  // at the WRONG resource level: granted on every zone, absent at the account,
+  // so `POST /accounts/{id}/access/apps` answered 403 while the dashboard
+  // showed the permission plainly present. Cost an apply to find.
+  //
+  // Every match is granted. `buildPolicies` already splits them by scope, so
+  // the account-scoped variant lands on the account policy and the zone-scoped
+  // one on the zone policy, which is exactly what picking that permission in
+  // the dashboard does. Naming a permission means naming it wherever it lives;
+  // there is no way for an instance to express "only the zone-scoped half",
+  // and no case yet where that distinction was the intent.
+  const groups = config.permissions.flatMap((name) => {
+    const matches = available.filter((g) => g.name === name)
+    if (matches.length === 0) {
+      throw new Error(
+        `Permission group "${name}" not found. Available: ${available.map((g) => g.name).join(', ')}`,
+      )
+    }
+    return matches
+  })
+  return { groups, available }
+}
+
+/** The id of one `zones` entry. Only a name costs a call. */
+async function resolveZone(
+  rootToken: string,
+  zone: string | { id: string } | { from: string; output: string },
+  i: number,
+  ctx: Pick<ApplyContext, 'output'>,
+): Promise<string> {
+  if (typeof zone !== 'string') {
+    return 'id' in zone ? zone.id : ctx.output(zone, `zones[${i}]`)
+  }
+  let found: Array<{ id: string; name: string }>
+  try {
+    found = await cf<Array<{ id: string; name: string }>>(
+      rootToken,
+      'GET',
+      `/zones?name=${encodeURIComponent(zone)}`,
+    )
+  } catch (err) {
+    if (!(err instanceof CfError)) throw err
+    throw new Error(
+      `Could not look up zone "${zone}" by name: ${err.message}\n` +
+        `  Looking a zone up needs "Zone Read" on the root token. A root that only creates tokens does not have it: ` +
+        `give the zone by id instead, \`zones: [{ id: '<zone id>' }]\`, or \`{ from, output }\` into a cloudflare-zone instance's \`zoneId\`.`,
+      { cause: err },
+    )
+  }
+  const match = found[0]
+  if (!match) throw new Error(`Zone "${zone}" not found (root token needs "Zone Read")`)
+  return match.id
+}
+
+/** A policy as this module writes it or as Cloudflare lists it. */
+interface HeldPolicy {
+  effect: string
+  permission_groups: Array<{ id: string; name?: string }>
+  resources: Record<string, unknown>
+}
+
+const stable = (value: unknown): string =>
+  typeof value !== 'object' || value === null
+    ? JSON.stringify(value)
+    : JSON.stringify(
+        Object.entries(value)
+          .toSorted(([a], [b]) => a.localeCompare(b))
+          .map(([key, each]) => [key, stable(each)]),
+      )
+
+/** A resource of a policy, in words. */
+function describeResource(key: string, value: unknown): string {
+  const zone = /^com\.cloudflare\.api\.account\.zone\.([^.*]+)$/.exec(key)?.[1]
+  if (zone) return `zone ${zone}`
+  if (/^com\.cloudflare\.api\.account\.[^.]+$/.test(key)) {
+    return typeof value === 'object' ? 'every zone of the account' : 'the account'
+  }
+  return key
+}
+
+/**
+ * Each permission on each resource, one entry apiece, so that how they are
+ * grouped into policies (Cloudflare's to choose) is not read as a difference.
+ */
+function grantsOf(policies: HeldPolicy[], names: Map<string, string>): Map<string, string> {
+  const grants = new Map<string, string>()
+  for (const policy of policies) {
+    for (const group of policy.permission_groups) {
+      for (const [key, value] of Object.entries(policy.resources)) {
+        const name = names.get(group.id) ?? group.name ?? group.id
+        const denied = policy.effect === 'allow' ? '' : ` (${policy.effect})`
+        grants.set(
+          `${policy.effect} ${group.id} ${key} ${stable(value)}`,
+          `"${name}" on ${describeResource(key, value)}${denied}`,
+        )
+      }
+    }
+  }
+  return grants
+}
+
 /** Account-owned token with the given name, if any. Single page by design:
  * an account approaching 500 tokens has bigger problems than this lookup. */
 async function findTokenByName(
   rootToken: string,
   accountId: string,
   name: string,
-): Promise<{ id: string } | undefined> {
-  const tokens = await cf<Array<{ id: string; name: string }>>(
+): Promise<{ id: string; policies?: HeldPolicy[] } | undefined> {
+  const tokens = await cf<Array<{ id: string; name: string; policies?: HeldPolicy[] }>>(
     rootToken,
     'GET',
     `/accounts/${accountId}/tokens?per_page=500`,
@@ -256,62 +374,12 @@ export const cloudflareTokenModule = defineModule({
     const rootToken = ctx.secret(config.rootTokenSecret)
 
     // 1. Resolve permission names → group ids. Fail fast before any mutation.
-    const available = await cf<PermissionGroup[]>(
-      rootToken,
-      'GET',
-      `/accounts/${config.accountId}/tokens/permission_groups`,
-    )
-    // A permission NAME can denote more than one group. Cloudflare publishes
-    // several of them twice ("Access: Apps and Policies Write" exists both
-    // account-scoped and zone-scoped), and `find` silently took whichever came
-    // first in the API's ordering. That produced a token holding the permission
-    // at the WRONG resource level: granted on every zone, absent at the account,
-    // so `POST /accounts/{id}/access/apps` answered 403 while the dashboard
-    // showed the permission plainly present. Cost an apply to find.
-    //
-    // Every match is granted. `buildPolicies` already splits them by scope, so
-    // the account-scoped variant lands on the account policy and the zone-scoped
-    // one on the zone policy, which is exactly what picking that permission in
-    // the dashboard does. Naming a permission means naming it wherever it lives;
-    // there is no way for an instance to express "only the zone-scoped half",
-    // and no case yet where that distinction was the intent.
-    const groups = config.permissions.flatMap((name) => {
-      const matches = available.filter((g) => g.name === name)
-      if (matches.length === 0) {
-        throw new Error(
-          `Permission group "${name}" not found. Available: ${available.map((g) => g.name).join(', ')}`,
-        )
-      }
-      return matches
-    })
+    const { groups } = await resolveGroups(rootToken, config)
 
     // 2. Resolve zones → ids (only when zone scoping is requested). An id or a
     //    reference is taken as given; only a name costs a call.
     const zoneIds = await Promise.all(
-      config.zones.map(async (zone, i) => {
-        if (typeof zone !== 'string') {
-          return 'id' in zone ? zone.id : ctx.output(zone, `zones[${i}]`)
-        }
-        let found: Array<{ id: string; name: string }>
-        try {
-          found = await cf<Array<{ id: string; name: string }>>(
-            rootToken,
-            'GET',
-            `/zones?name=${encodeURIComponent(zone)}`,
-          )
-        } catch (err) {
-          if (!(err instanceof CfError)) throw err
-          throw new Error(
-            `Could not look up zone "${zone}" by name: ${err.message}\n` +
-              `  Looking a zone up needs "Zone Read" on the root token. A root that only creates tokens does not have it: ` +
-              `give the zone by id instead, \`zones: [{ id: '<zone id>' }]\`, or \`{ from, output }\` into a cloudflare-zone instance's \`zoneId\`.`,
-            { cause: err },
-          )
-        }
-        const match = found[0]
-        if (!match) throw new Error(`Zone "${zone}" not found (root token needs "Zone Read")`)
-        return match.id
-      }),
+      config.zones.map((zone, i) => resolveZone(rootToken, zone, i, ctx)),
     )
 
     const policies = buildPolicies(config.accountId, groups, zoneIds)
@@ -347,6 +415,55 @@ export const cloudflareTokenModule = defineModule({
     }
 
     return { tokenId, tokenValue, ...deriveS3Credentials(tokenId, tokenValue) }
+  },
+  /**
+   * Reads with the root, since only it lists the account's tokens, and behind a
+   * key broker those reads are all the root can be asked for. No value is made,
+   * so an importer of `tokenValue` is told it exists only after an apply.
+   */
+  async plan(config, ctx) {
+    const rootToken = ctx.secret(config.rootTokenSecret)
+    const { groups, available } = await resolveGroups(rootToken, config)
+    const zoneIds: string[] = []
+    let zoneUnknown: string | undefined
+    for (const [i, zone] of config.zones.entries()) {
+      try {
+        zoneIds.push(await resolveZone(rootToken, zone, i, ctx))
+      } catch (err) {
+        if (!(err instanceof Error) || !(UNKNOWN_OUTPUT in err)) throw err
+        zoneUnknown = err.message
+      }
+    }
+    const existing = await findTokenByName(rootToken, config.accountId, config.tokenName)
+    const what = `token "${config.tokenName}"`
+    if (!existing) {
+      return { steps: [{ action: 'create', what, to: config.permissions.join(', ') }] }
+    }
+
+    const steps: PlanStep[] = [
+      { action: 'change', what: `${what} value`, why: 'rolled on every apply', every: true },
+    ]
+    if (zoneUnknown !== undefined || existing.policies === undefined) {
+      steps.push({
+        action: 'unknown',
+        what: `${what} policies`,
+        why: zoneUnknown ?? 'Cloudflare listed the token without them',
+      })
+    } else {
+      const names = new Map(available.map((g) => [g.id, g.name]))
+      const wanted = grantsOf(buildPolicies(config.accountId, groups, zoneIds), names)
+      const held = grantsOf(existing.policies, names)
+      for (const [key, grant] of wanted) {
+        if (!held.has(key)) steps.push({ action: 'create', what: `permission ${grant}` })
+      }
+      for (const [key, grant] of held) {
+        if (!wanted.has(key)) steps.push({ action: 'delete', what: `permission ${grant}` })
+      }
+      if (steps.length === 1) {
+        steps.push({ action: 'keep', what: `${what} policies`, why: 'as declared' })
+      }
+    }
+    return { steps, outputs: { tokenId: existing.id, s3AccessKeyId: existing.id } }
   },
   /**
    * A minted Cloudflare token authenticates before it can act, and the window

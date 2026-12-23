@@ -9,6 +9,7 @@ import type {
   InstanceOptions,
   ModuleDefinition,
   ModuleInstance,
+  PlanFn,
   ReadinessDeclaration,
   SecretOutputs,
 } from './types'
@@ -19,6 +20,8 @@ interface DefineModuleOptions<TConfig extends z.ZodType, TOutputs extends z.ZodT
   outputs: TOutputs
   apply: ApplyFn<z.infer<TConfig>, z.infer<TOutputs>>
   destroy?: DestroyFn<z.infer<TConfig>>
+  /** What an apply would do, reading only; see `PlanFn`. */
+  plan?: PlanFn<z.infer<TConfig>, z.infer<TOutputs>>
   /** What proves the applied resource is usable; see `ReadinessDeclaration`. */
   ready?: ReadinessDeclaration<z.infer<TConfig>, z.infer<TOutputs>>
   /** Operator-invoked verbs, by name; see `ActionDeclaration`. */
@@ -105,6 +108,7 @@ export function defineModule<TConfig extends z.ZodType, TOutputs extends z.ZodTy
     // passed through untouched.
     apply: (config, ctx) => opts.apply(config, ensureApplyContext(ctx)),
     destroy: opts.destroy && ((config, ctx) => opts.destroy!(config, ensureApplyContext(ctx))),
+    plan: opts.plan && ((config, ctx) => opts.plan!(config, ensureApplyContext(ctx))),
     // A probe is a module body like any other: it reaches the provider, and it
     // reads its credential the same way `apply` did. So it gets the same
     // context, normalized in the same place.

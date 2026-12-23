@@ -1,6 +1,6 @@
 import { z } from 'zod'
 import { defineModule } from '../../src/define-module'
-import type { ApplyContext } from '../../src/types'
+import type { ApplyContext, PlanStep } from '../../src/types'
 import {
   type ApiTokenSource,
   apiTokenFor,
@@ -10,6 +10,9 @@ import {
   type CfOptions,
   tokenScopeHint,
 } from '../cloudflare-api'
+// Reached through the namespace: an older `cloudflare-api` beside this module
+// then costs it the plan and not the apply, where a named import would not load.
+import * as cloudflareApi from '../cloudflare-api'
 
 /**
  * cloudflare-email: provisions Cloudflare Email Service (public beta) for a
@@ -242,6 +245,151 @@ function ruleAction(
   return { type: 'drop' }
 }
 
+// ── Reading, shared by apply and plan ─────────────────────────────────────
+
+/** The domain's onboarding for sending, when it has one. */
+async function findSendingDomain(
+  token: string,
+  zoneId: string,
+  domain: string,
+  OPTS: CfOptions,
+): Promise<SendingSubdomain | undefined> {
+  const subdomains = await cf<SendingSubdomain[]>(
+    token,
+    'GET',
+    `/zones/${zoneId}/email/sending/subdomains`,
+    undefined,
+    OPTS,
+  )
+  return subdomains.find((s) => s.name === domain)
+}
+
+async function routingIsOn(token: string, zoneId: string, OPTS: CfOptions): Promise<boolean> {
+  const settings = await cf<{ enabled?: boolean; status?: string }>(
+    token,
+    'GET',
+    `/zones/${zoneId}/email/routing`,
+    undefined,
+    OPTS,
+  )
+  return settings.enabled === true || settings.status === 'ready'
+}
+
+/**
+ * Whether a subdomain still needs its routing records. Some API versions only
+ * expose subdomain enrollment by POST and answer 404 here, which needs them too.
+ */
+async function subdomainLacksRouting(
+  token: string,
+  zoneId: string,
+  domain: string,
+  OPTS: CfOptions,
+): Promise<boolean> {
+  try {
+    const dns = await cf<Array<Record<string, unknown>>>(
+      token,
+      'GET',
+      `/zones/${zoneId}/email/routing/dns?subdomain=${encodeURIComponent(domain)}`,
+      undefined,
+      OPTS,
+    )
+    return !(Array.isArray(dns) && dns.some((r) => r.type === 'MX'))
+  } catch (err) {
+    if (err instanceof CfError && err.status === 404) return true
+    throw err
+  }
+}
+
+async function findDestination(
+  token: string,
+  accountId: string,
+  email: string,
+  OPTS: CfOptions,
+): Promise<{ email: string; verified?: string | null } | undefined> {
+  const addresses = await cf<Array<{ email: string; verified?: string | null }>>(
+    token,
+    'GET',
+    `/accounts/${accountId}/email/routing/addresses?per_page=50`,
+    undefined,
+    OPTS,
+  )
+  return addresses.find((a) => a.email.toLowerCase() === email.toLowerCase())
+}
+
+const notVerified = (email: string): string =>
+  `Destination address ${email} is not verified yet. Cloudflare has emailed it a ` +
+  `verification link; click it, then re-run zbc apply.`
+
+/** Every address this instance forwards to. */
+function forwardTargets(config: {
+  addresses: Array<{ action: string; destination?: string }>
+  catchAll?: { action: string; destination?: string }
+}): string[] {
+  const targets = new Set<string>()
+  for (const a of config.addresses) {
+    if (a.action === 'forward' && a.destination) targets.add(a.destination)
+  }
+  if (config.catchAll?.action === 'forward' && config.catchAll.destination) {
+    targets.add(config.catchAll.destination)
+  }
+  return [...targets]
+}
+
+/** The rules an apply matches its addresses against. */
+function readExistingRules(token: string, zoneId: string, OPTS: CfOptions): Promise<RoutingRule[]> {
+  return cf<RoutingRule[]>(
+    token,
+    'GET',
+    `/zones/${zoneId}/email/routing/rules?per_page=50`,
+    undefined,
+    OPTS,
+  )
+}
+
+const findRule = (rules: RoutingRule[], email: string): RoutingRule | undefined =>
+  rules.find(
+    (r) =>
+      r.name === `${RULE_PREFIX}${email}` ||
+      r.matchers.some((m) => m.type === 'literal' && m.value === email),
+  )
+
+/** The rule an apply writes for an address. */
+function addressRule(email: string, action: { type: string; value?: string[] }) {
+  return {
+    name: `${RULE_PREFIX}${email}`,
+    enabled: true,
+    matchers: [{ type: 'literal', field: 'to', value: email }],
+    actions: [action],
+  }
+}
+
+function catchAllRule(action: { type: string; value?: string[] }) {
+  return {
+    name: `${RULE_PREFIX}catch-all`,
+    enabled: true,
+    matchers: [{ type: 'all' }],
+    actions: [action],
+  }
+}
+
+/** What a rule does with mail, in words: what a plan compares and shows. */
+function describeRule(rule: {
+  name?: string
+  enabled?: boolean
+  matchers?: Array<{ type: string; field?: string; value?: string }>
+  actions?: Array<{ type: string; value?: string[] }>
+}): string {
+  // Which mail, too: a rule can keep its name while its address is edited.
+  const matchers = (rule.matchers ?? []).map((m) =>
+    m.type === 'all' ? 'all mail' : `mail ${m.field ?? m.type} ${m.value ?? ''}`,
+  )
+  const actions = (rule.actions ?? []).map((a) =>
+    a.value?.length ? `${a.type} → ${a.value.join(', ')}` : a.type,
+  )
+  const off = rule.enabled === false ? ', off' : ''
+  return `${matchers.join(' and ') || 'no matcher'}: ${actions.join('; ') || 'no action'}${off} (named ${rule.name || 'nothing'})`
+}
+
 /**
  * Ensure a forward destination exists and is verified. Creating an address
  * triggers Cloudflare's verification email; verification itself is a manual
@@ -254,23 +402,13 @@ async function ensureDestinationVerified(
   email: string,
   OPTS: CfOptions,
 ): Promise<void> {
-  const addresses = await cf<Array<{ email: string; verified?: string | null }>>(
-    token,
-    'GET',
-    `/accounts/${accountId}/email/routing/addresses?per_page=50`,
-    undefined,
-    OPTS,
-  )
-  const existing = addresses.find((a) => a.email.toLowerCase() === email.toLowerCase())
+  const existing = await findDestination(token, accountId, email, OPTS)
   if (existing?.verified) return
   if (!existing) {
     await cf(token, 'POST', `/accounts/${accountId}/email/routing/addresses`, { email }, OPTS)
     console.log(`  Created destination address ${email}; verification email sent`)
   }
-  throw new Error(
-    `Destination address ${email} is not verified yet. Cloudflare has emailed it a ` +
-      `verification link; click it, then re-run zbc apply.`,
-  )
+  throw new Error(notVerified(email))
 }
 
 /** Recorded in outputs when the API carried no status for a record. */
@@ -430,14 +568,7 @@ export const cloudflareEmailModule = defineModule({
 
     // ── 1. Outbound sending: onboard the (sub)domain, surface DNS status ────
     if (config.enableSending) {
-      const subdomains = await cf<SendingSubdomain[]>(
-        token,
-        'GET',
-        `/zones/${zoneId}/email/sending/subdomains`,
-        undefined,
-        OPTS,
-      )
-      let sub = subdomains.find((s) => s.name === domain)
+      let sub = await findSendingDomain(token, zoneId, domain, OPTS)
       if (sub) {
         console.log(`  Sending: ${domain} already onboarded`)
       } else {
@@ -486,14 +617,7 @@ export const cloudflareEmailModule = defineModule({
 
     // ── 2. Inbound routing: enable, subdomain DNS, rules, catch-all ─────────
     if (config.enableRouting) {
-      const settings = await cf<{ enabled?: boolean; status?: string }>(
-        token,
-        'GET',
-        `/zones/${zoneId}/email/routing`,
-        undefined,
-        OPTS,
-      )
-      if (settings.enabled || settings.status === 'ready') {
+      if (await routingIsOn(token, zoneId, OPTS)) {
         console.log(`  Routing: already enabled on zone`)
       } else {
         await cf(token, 'POST', `/zones/${zoneId}/email/routing/enable`, undefined, OPTS)
@@ -506,29 +630,11 @@ export const cloudflareEmailModule = defineModule({
       // first via the subdomain query param.
       const zone = await cf<{ name: string }>(token, 'GET', `/zones/${zoneId}`, undefined, OPTS)
       if (domain !== zone.name) {
-        try {
-          const dns = await cf<Array<Record<string, unknown>>>(
-            token,
-            'GET',
-            `/zones/${zoneId}/email/routing/dns?subdomain=${encodeURIComponent(domain)}`,
-            undefined,
-            OPTS,
-          )
-          const hasMx = Array.isArray(dns) && dns.some((r) => r.type === 'MX')
-          if (!hasMx) {
-            await cf(token, 'POST', `/zones/${zoneId}/email/routing/dns`, { name: domain }, OPTS)
-            console.log(`  Routing: provisioned DNS for subdomain ${domain}`)
-          } else {
-            console.log(`  Routing: subdomain ${domain} DNS already provisioned`)
-          }
-        } catch (err) {
-          // Some API versions only expose subdomain enrollment via POST; try it.
-          if (err instanceof CfError && err.status === 404) {
-            await cf(token, 'POST', `/zones/${zoneId}/email/routing/dns`, { name: domain }, OPTS)
-            console.log(`  Routing: provisioned DNS for subdomain ${domain}`)
-          } else {
-            throw err
-          }
+        if (await subdomainLacksRouting(token, zoneId, domain, OPTS)) {
+          await cf(token, 'POST', `/zones/${zoneId}/email/routing/dns`, { name: domain }, OPTS)
+          console.log(`  Routing: provisioned DNS for subdomain ${domain}`)
+        } else {
+          console.log(`  Routing: subdomain ${domain} DNS already provisioned`)
         }
       }
 
@@ -551,39 +657,16 @@ export const cloudflareEmailModule = defineModule({
       }
 
       // Pre-verify every forward destination before touching rules.
-      const forwardTargets = new Set<string>()
-      for (const a of config.addresses) {
-        if (a.action === 'forward' && a.destination) forwardTargets.add(a.destination)
-      }
-      if (config.catchAll?.action === 'forward' && config.catchAll.destination) {
-        forwardTargets.add(config.catchAll.destination)
-      }
-      for (const dest of forwardTargets) {
+      for (const dest of forwardTargets(config)) {
         await ensureDestinationVerified(token, accountId, dest, OPTS)
       }
 
       // Upsert literal rules for each address.
-      const existingRules = await cf<RoutingRule[]>(
-        token,
-        'GET',
-        `/zones/${zoneId}/email/routing/rules?per_page=50`,
-        undefined,
-        OPTS,
-      )
+      const existingRules = await readExistingRules(token, zoneId, OPTS)
       for (const entry of config.addresses) {
         const email = `${entry.localPart}@${domain}`
-        const ruleName = `${RULE_PREFIX}${email}`
-        const body = {
-          name: ruleName,
-          enabled: true,
-          matchers: [{ type: 'literal', field: 'to', value: email }],
-          actions: [ruleAction(entry, ctx, `addresses[${entry.localPart}]`)],
-        }
-        const existing = existingRules.find(
-          (r) =>
-            r.name === ruleName ||
-            r.matchers.some((m) => m.type === 'literal' && m.value === email),
-        )
+        const body = addressRule(email, ruleAction(entry, ctx, `addresses[${entry.localPart}]`))
+        const existing = findRule(existingRules, email)
         if (existing) {
           await cf(token, 'PUT', `/zones/${zoneId}/email/routing/rules/${existing.id}`, body, OPTS)
           console.log(`  Routing: updated rule for ${email} → ${entry.action}`)
@@ -599,12 +682,7 @@ export const cloudflareEmailModule = defineModule({
           token,
           'PUT',
           `/zones/${zoneId}/email/routing/rules/catch_all`,
-          {
-            name: `${RULE_PREFIX}catch-all`,
-            enabled: true,
-            matchers: [{ type: 'all' }],
-            actions: [ruleAction(config.catchAll, ctx, 'catchAll')],
-          },
+          catchAllRule(ruleAction(config.catchAll, ctx, 'catchAll')),
           OPTS,
         )
         console.log(`  Routing: catch-all → ${config.catchAll.action}`)
@@ -807,6 +885,118 @@ export const cloudflareEmailModule = defineModule({
         new Error(`Email config for ${domain} still stands:\n  ${standing.join('\n  ')}`),
         { [Symbol.for('zbc.destroy.leftStanding')]: true },
       )
+    }
+  },
+  async plan(config, ctx) {
+    const read = cloudflareApi.planTokenFor(config.apiToken, ctx)
+    const token = read.token
+    const OPTS = optsFor(config.apiToken)
+    const { accountId, domain } = config
+    const zoneId = await zoneIdFor(config, ctx, token, OPTS)
+    const steps: PlanStep[] = cloudflareApi.standInStep(read)
+
+    if (config.enableSending) {
+      const what = `sending from ${domain}`
+      steps.push(
+        (await findSendingDomain(token, zoneId, domain, OPTS))
+          ? { action: 'keep', what, why: 'already onboarded' }
+          : { action: 'create', what, why: 'Cloudflare adds its SPF, DKIM, DMARC and bounce MX' },
+      )
+    }
+
+    if (config.enableRouting) {
+      const on = await routingIsOn(token, zoneId, OPTS)
+      steps.push(
+        on
+          ? { action: 'keep', what: 'Email Routing on the zone', why: 'already on' }
+          : {
+              action: 'change',
+              what: 'Email Routing on the zone',
+              from: 'off',
+              to: 'on',
+              why: 'Cloudflare adds and locks the MX and SPF records',
+            },
+      )
+
+      const zone = await cf<{ name: string }>(token, 'GET', `/zones/${zoneId}`, undefined, OPTS)
+      if (domain !== zone.name) {
+        const what = `routing records for ${domain}`
+        steps.push(
+          (await subdomainLacksRouting(token, zoneId, domain, OPTS))
+            ? { action: 'create', what }
+            : { action: 'keep', what, why: 'already there' },
+        )
+      }
+
+      for (const email of forwardTargets(config)) {
+        const what = `destination address ${email}`
+        const existing = await findDestination(token, accountId, email, OPTS)
+        if (existing?.verified) {
+          steps.push({ action: 'keep', what, why: 'verified' })
+          continue
+        }
+        if (!existing) {
+          steps.push({ action: 'create', what, why: 'Cloudflare emails it a verification link' })
+        }
+        steps.push({ action: 'unknown', what: 'an apply would stop', why: notVerified(email) })
+      }
+
+      const compare = (
+        what: string,
+        held: RoutingRule | undefined,
+        entry: { action: string; destination?: string; workerName?: WorkerRef },
+        field: string,
+        rule: (action: { type: string; value?: string[] }) => ReturnType<typeof catchAllRule>,
+      ): PlanStep => {
+        let wanted: ReturnType<typeof catchAllRule>
+        try {
+          wanted = rule(ruleAction(entry, ctx, field))
+        } catch (err) {
+          if (!cloudflareApi.isUnknownOutput(err)) throw err
+          return { action: 'unknown', what, why: (err as Error).message }
+        }
+        const to = describeRule(wanted)
+        if (!held) return { action: 'create', what, to }
+        const from = describeRule(held)
+        return from === to
+          ? { action: 'keep', what, why: to }
+          : { action: 'change', what, from, to }
+      }
+
+      const rules = await readExistingRules(token, zoneId, OPTS)
+      for (const entry of config.addresses) {
+        const email = `${entry.localPart}@${domain}`
+        steps.push(
+          compare(
+            `rule for ${email}`,
+            findRule(rules, email),
+            entry,
+            `addresses[${entry.localPart}]`,
+            (action) => addressRule(email, action),
+          ),
+        )
+      }
+      if (config.catchAll) {
+        const held = await cf<RoutingRule>(
+          token,
+          'GET',
+          `/zones/${zoneId}/email/routing/rules/catch_all`,
+          undefined,
+          OPTS,
+        )
+        steps.push(compare('catch-all', held, config.catchAll, 'catchAll', catchAllRule))
+      }
+    }
+
+    return {
+      steps,
+      outputs: {
+        accountId,
+        domain,
+        sendingEnabled: config.enableSending,
+        routingEnabled: config.enableRouting,
+        addresses: config.addresses.map((a) => `${a.localPart}@${domain}`),
+      },
     }
   },
 })

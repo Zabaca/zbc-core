@@ -26,7 +26,7 @@
 
 import { z } from 'zod'
 import { resolveOutput } from '../../src/context'
-import type { ApplyContext } from '../../src/types'
+import type { ApplyContext, PlanStep } from '../../src/types'
 
 export const API = 'https://api.cloudflare.com/client/v4'
 
@@ -345,4 +345,71 @@ export function tokenScopeHint(source: ApiTokenSource | undefined, needs: string
     `${refused}The token this instance takes from \`${source.from}\` (its \`${source.output}\` output) ` +
     `is likely missing ${needs}. Grant it where that instance mints the token, and re-run zbc apply.`
   )
+}
+
+// ── Reading for a plan (ADR-0029) ─────────────────────────────────────────
+
+/** A read-only token a plan reads with, in the environment or secrets.yaml. */
+const PLAN_TOKEN = 'CLOUDFLARE_PLAN_TOKEN'
+/** The mark on the error of an output that only an apply produces. */
+const UNKNOWN_OUTPUT = Symbol.for('zbc.plan.unknownOutput')
+
+/**
+ * Whether `err` says an output exists only after an apply. The mark is read
+ * here and not imported from the engine, which a project may hold an older
+ * copy of.
+ */
+export function isUnknownOutput(err: unknown): boolean {
+  return (
+    err instanceof Error && (err as unknown as Record<symbol, unknown>)[UNKNOWN_OUTPUT] === true
+  )
+}
+
+export interface PlanToken {
+  token: string
+  /**
+   * The name of the credential read with when it is not the one an apply would
+   * use. Such a token may see less, so what it does not list is not known to be
+   * absent.
+   */
+  standIn?: string
+}
+
+/**
+ * The token a plan reads Cloudflare with. A plan cannot mint, and the common
+ * wiring takes a module's token from a `cloudflare-token` instance, whose
+ * value exists only during an apply. So, in order: `CLOUDFLARE_PLAN_TOKEN`
+ * when set, for every read; the instance's own credential; and, when that one
+ * comes only from an apply, `CLOUDFLARE_API_TOKEN`.
+ */
+export function planTokenFor(
+  source: ApiTokenSource | undefined,
+  ctx: Pick<ApplyContext, 'secret' | 'output' | 'secrets'>,
+): PlanToken {
+  const given = process.env[PLAN_TOKEN] || ctx.secrets[PLAN_TOKEN]
+  if (given) return { token: given, standIn: PLAN_TOKEN }
+  try {
+    return { token: apiTokenFor(source, ctx) }
+  } catch (err) {
+    const atRest = ctx.secrets.CLOUDFLARE_API_TOKEN
+    if (!isUnknownOutput(err)) throw err
+    if (!atRest) {
+      throw Object.assign(
+        new Error(
+          `${(err as Error).message}. To plan it, set ${PLAN_TOKEN} to a token that can only ` +
+            'read: declare a `cloudflare-stored-token` instance with read permissions and run ' +
+            '`zbc run <env> <that instance> mint` (zbc docs, "A token for planning").',
+        ),
+        { [UNKNOWN_OUTPUT]: true },
+      )
+    }
+    return { token: atRest, standIn: 'CLOUDFLARE_API_TOKEN' }
+  }
+}
+
+/** The step that says a plan read with another credential than the apply's. */
+export function standInStep(read: PlanToken): PlanStep[] {
+  return read.standIn
+    ? [{ action: 'keep', what: 'credential', why: `read with ${read.standIn}, not the apply's` }]
+    : []
 }

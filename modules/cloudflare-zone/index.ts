@@ -1,6 +1,10 @@
 import { z } from 'zod'
 import { defineModule } from '../../src/define-module'
+import type { PlanStep } from '../../src/types'
 import { cf, cfRaw } from '../cloudflare-api'
+// Reached through the namespace: an older `cloudflare-api` beside this module
+// then costs it the plan and not the apply, where a named import would not load.
+import * as cloudflareApi from '../cloudflare-api'
 
 // cloudflare-zone: a DNS zone's records as repo state instead of dashboard
 // state. CLAUDE.md names Cloudflare DNS as off-box state we own; `cloudflare-token`
@@ -732,6 +736,93 @@ async function createZone(token: string, name: string, accountId: string): Promi
   }
 }
 
+// ── Reading, shared by apply and plan ─────────────────────────────────────
+
+/** The zone as this token sees it; refused when another account holds it. */
+async function lookupZone(
+  token: string,
+  config: { zone: string; accountId: string },
+): Promise<CfZone | undefined> {
+  const zones = await cf<CfZone[]>(token, 'GET', `/zones?name=${encodeURIComponent(config.zone)}`)
+  const found = zones.find((each) => each.name.toLowerCase() === config.zone.toLowerCase())
+  if (found?.account && found.account.id !== config.accountId) {
+    throw new Error(
+      `refusing to apply: zone "${config.zone}" lives in Cloudflare account ${found.account.id}, ` +
+        `but this instance declares ${config.accountId}. Each zone belongs to exactly one ` +
+        `account; converging the right records into the wrong tenant is not a ` +
+        `mistake worth being able to make.`,
+    )
+  }
+  return found
+}
+
+const zoneAbsent = (zone: string): string =>
+  `Zone "${zone}" not found. Either it is not in this Cloudflare account, or the ` +
+  `imported token lacks "Zone Read". Set createIfAbsent: true on this instance to create ` +
+  `it (the token then also needs "Zone Write" across the account).`
+
+/**
+ * The records and settings an apply would move, read and compared before
+ * anything is written. `refusal` says why the settings cannot converge.
+ */
+async function compareZone(
+  token: string,
+  config: { zone: string; records: RecordConfig[]; settings: ZoneSettings },
+  zoneId: string,
+) {
+  const desired = config.records.map((record) => desiredRecord(record, config.zone))
+  const actual = await listRecords(token, zoneId)
+  const plan = planZone({ desired, actual })
+
+  // `undefined` values are dropped rather than declared. `.partial()` keeps an
+  // explicitly-undefined key in zod's output, and an instance written in the
+  // environment-conditional style this repo uses elsewhere
+  // (`always_use_https: process.env.X ? 'on' : undefined`) would otherwise
+  // reach Cloudflare as a PATCH with an empty body, after the records had
+  // already been written, which is the one thing the plan-first order exists
+  // to prevent.
+  const desiredSettings: Record<string, string> = {}
+  for (const [id, value] of Object.entries(config.settings)) {
+    if (value !== undefined) desiredSettings[id] = value
+  }
+  let settingsPlan: SettingsPlan = { change: [], unchanged: [], notEditable: [], missing: [] }
+  if (Object.keys(desiredSettings).length > 0) {
+    const actualSettings = await cf<ActualSetting[]>(token, 'GET', `/zones/${zoneId}/settings`)
+    settingsPlan = planSettings({ desired: desiredSettings, actual: actualSettings })
+  }
+  const parts: string[] = []
+  if (settingsPlan.notEditable.length > 0) {
+    parts.push(
+      `${settingsPlan.notEditable.join(', ')}: these must move and the zone reports them ` +
+        `as not editable, which on Cloudflare means the setting is gated on the account's ` +
+        `plan`,
+    )
+  }
+  if (settingsPlan.missing.length > 0) {
+    parts.push(
+      `${settingsPlan.missing.join(', ')}: Cloudflare does not offer a setting under ` +
+        `these ids on this zone`,
+    )
+  }
+  const refusal =
+    parts.length > 0
+      ? `refusing to apply: zone "${config.zone}" cannot converge every declared setting. ` +
+        `${parts.join('; ')}.`
+      : undefined
+  return { desired, actual, plan, desiredSettings, settingsPlan, refusal }
+}
+
+/** A record's value as a plan shows it, with what `describeRecord` leaves out. */
+function recordValue(record: DesiredRecord): string {
+  const parts = [record.content]
+  if (record.type === 'MX' || record.type === 'SRV') parts.push(`priority ${record.priority ?? 0}`)
+  if (PROXIABLE.has(record.type)) parts.push(record.proxied ? 'proxied' : 'DNS only')
+  if (record.ttl !== AUTO_TTL) parts.push(`ttl ${record.ttl}`)
+  return parts.join(', ')
+}
+
+const recordName = (record: DesiredRecord): string => `${record.type} ${record.name}`
+
 export const cloudflareZoneModule = defineModule({
   name: 'cloudflare-zone',
   configSchema,
@@ -765,23 +856,8 @@ export const cloudflareZoneModule = defineModule({
     //    refused BEFORE anything decides whether to create, so that refusal
     //    cannot turn into a second zone for the same name beside the first. A
     //    zone the token cannot see is a different case; see `createIfAbsent`.
-    const zones = await cf<CfZone[]>(token, 'GET', `/zones?name=${encodeURIComponent(config.zone)}`)
-    const found = zones.find((each) => each.name.toLowerCase() === config.zone.toLowerCase())
-    if (found?.account && found.account.id !== config.accountId) {
-      throw new Error(
-        `refusing to apply: zone "${config.zone}" lives in Cloudflare account ${found.account.id}, ` +
-          `but this instance declares ${config.accountId}. Each zone belongs to exactly one ` +
-          `account; converging the right records into the wrong tenant is not a ` +
-          `mistake worth being able to make.`,
-      )
-    }
-    if (!found && !config.createIfAbsent) {
-      throw new Error(
-        `Zone "${config.zone}" not found. Either it is not in this Cloudflare account, or the ` +
-          `imported token lacks "Zone Read". Set createIfAbsent: true on this instance to create ` +
-          `it (the token then also needs "Zone Write" across the account).`,
-      )
-    }
+    const found = await lookupZone(token, config)
+    if (!found && !config.createIfAbsent) throw new Error(zoneAbsent(config.zone))
     const zone = found ?? (await createZone(token, config.zone, config.accountId))
     const zoneCreated = found === undefined
     if (zoneCreated) {
@@ -810,10 +886,15 @@ export const cloudflareZoneModule = defineModule({
       )
     }
 
-    // 2. Diff the whole zone before mutating any of it.
-    const desired = config.records.map((record) => desiredRecord(record, config.zone))
-    const actual = await listRecords(token, zone.id)
-    const plan = planZone({ desired, actual })
+    // 2. Diff the whole zone, records and settings, before mutating any of it:
+    //    a settings refusal that arrived after half the records had been
+    //    created would leave the zone in a state neither the file nor the
+    //    previous apply describes.
+    const { desired, actual, plan, desiredSettings, settingsPlan, refusal } = await compareZone(
+      token,
+      config,
+      zone.id,
+    )
 
     console.log(
       `  Zone ${config.zone} (${zone.id}): ${desired.length} declared, ${actual.length} present`,
@@ -822,49 +903,16 @@ export const cloudflareZoneModule = defineModule({
       console.log(`    · ${describeRecord(record)}, left alone (cloudflare-email ${purpose})`)
     }
 
-    // 3. Plan the settings BEFORE any record is written. A settings refusal
-    //    that arrived after half the records had been created would leave the
-    //    zone in a state neither the file nor the previous apply describes.
-    // `undefined` values are dropped rather than declared. `.partial()` keeps an
-    // explicitly-undefined key in zod's output, and an instance written in the
-    // environment-conditional style this repo uses elsewhere
-    // (`always_use_https: process.env.X ? 'on' : undefined`) would otherwise
-    // reach Cloudflare as a PATCH with an empty body, after the records had
-    // already been written, which is the one thing the plan-first order exists
-    // to prevent.
-    const desiredSettings: Record<string, string> = {}
-    for (const [id, value] of Object.entries(config.settings)) {
-      if (value !== undefined) desiredSettings[id] = value
-    }
-    let settingsPlan: SettingsPlan = { change: [], unchanged: [], notEditable: [], missing: [] }
-    if (Object.keys(desiredSettings).length > 0) {
-      const actualSettings = await cf<ActualSetting[]>(token, 'GET', `/zones/${zone.id}/settings`)
-      settingsPlan = planSettings({ desired: desiredSettings, actual: actualSettings })
-      if (settingsPlan.notEditable.length > 0 || settingsPlan.missing.length > 0) {
-        const parts: string[] = []
-        if (settingsPlan.notEditable.length > 0) {
-          parts.push(
-            `${settingsPlan.notEditable.join(', ')}: these must move and the zone reports them ` +
-              `as not editable, which on Cloudflare means the setting is gated on the account's ` +
-              `plan`,
-          )
-        }
-        if (settingsPlan.missing.length > 0) {
-          parts.push(
-            `${settingsPlan.missing.join(', ')}: Cloudflare does not offer a setting under ` +
-              `these ids on this zone`,
-          )
-        }
-        throw new Error(
-          `refusing to apply: zone "${config.zone}" cannot converge every declared setting. ` +
-            `${parts.join('; ')}. ` +
-            (zoneCreated
-              ? `This apply created the zone itself (${zoneStatus}) and wrote nothing else: not ` +
-                `the settings that could be, and not the records.`
-              : `Nothing was written, not the settings that could be and not the records, so ` +
-                `this zone is exactly as the last apply left it.`),
-        )
-      }
+    // 3. Refuse before the first write.
+    if (refusal) {
+      throw new Error(
+        `${refusal} ` +
+          (zoneCreated
+            ? `This apply created the zone itself (${zoneStatus}) and wrote nothing else: not ` +
+              `the settings that could be, and not the records.`
+            : `Nothing was written, not the settings that could be and not the records, so ` +
+              `this zone is exactly as the last apply left it.`),
+      )
     }
 
     // 4. Creates and updates always apply.
@@ -926,6 +974,97 @@ export const cloudflareZoneModule = defineModule({
         ({ record, purpose }) => `${describeRecord(record)} (${purpose})`,
       ),
       changed,
+    }
+  },
+  async plan(config, ctx) {
+    const read = cloudflareApi.planTokenFor(config.apiToken, ctx)
+    const found = await lookupZone(read.token, config)
+    const steps: PlanStep[] = cloudflareApi.standInStep(read)
+
+    if (!found) {
+      // A token that may not see a zone gets an empty list, not a refusal.
+      if (read.standIn) {
+        steps.push({
+          action: 'unknown',
+          what: `zone ${config.zone}`,
+          why: `${read.standIn} does not list it: it may not exist, or this token may not see it`,
+        })
+        return { steps }
+      }
+      if (!config.createIfAbsent) throw new Error(zoneAbsent(config.zone))
+      steps.push({ action: 'create', what: `zone ${config.zone}` })
+      for (const record of config.records) {
+        const wanted = desiredRecord(record, config.zone)
+        steps.push({ action: 'create', what: recordName(wanted), to: recordValue(wanted) })
+      }
+      for (const [id, value] of Object.entries(config.settings)) {
+        if (value === undefined) continue
+        steps.push({
+          action: 'unknown',
+          what: `setting ${id}`,
+          why: `set to ${value} unless the new zone already holds it`,
+        })
+      }
+      return { steps }
+    }
+
+    const { plan, settingsPlan, desiredSettings, refusal } = await compareZone(
+      read.token,
+      config,
+      found.id,
+    )
+    if (refusal) steps.push({ action: 'unknown', what: 'an apply would fail', why: refusal })
+    for (const record of plan.create) {
+      steps.push({ action: 'create', what: recordName(record), to: recordValue(record) })
+    }
+    for (const { actual, desired } of plan.update) {
+      steps.push({
+        action: 'change',
+        what: recordName(desired),
+        from: recordValue(actual),
+        to: recordValue(desired),
+      })
+    }
+    for (const record of plan.undeclared) {
+      steps.push(
+        config.allowDelete
+          ? { action: 'delete', what: recordName(record), from: recordValue(record) }
+          : {
+              action: 'keep',
+              what: describeRecord(record),
+              why: 'declared nowhere; allowDelete is off',
+            },
+      )
+    }
+    for (const change of settingsPlan.change) {
+      steps.push({
+        action: 'change',
+        what: `setting ${change.id}`,
+        from: change.from,
+        to: change.to,
+      })
+    }
+    for (const id of settingsPlan.unchanged) {
+      steps.push({ action: 'keep', what: `setting ${id}`, why: `already ${desiredSettings[id]}` })
+    }
+    if (plan.unchanged.length > 0) {
+      steps.push({ action: 'keep', what: `${plan.unchanged.length} record(s)`, why: 'as declared' })
+    }
+    if (plan.emailProvisioned.length > 0) {
+      steps.push({
+        action: 'keep',
+        what: `${plan.emailProvisioned.length} mail record(s)`,
+        why: 'left to cloudflare-email',
+      })
+    }
+    return {
+      steps,
+      outputs: {
+        zoneId: found.id,
+        zoneName: found.name,
+        nameServers: found.name_servers ?? [],
+        zoneStatus: found.status ?? 'unknown',
+      },
     }
   },
 })

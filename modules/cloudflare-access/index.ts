@@ -1,8 +1,11 @@
 import { z } from 'zod'
 import { assertCanStore } from '../../src/context'
 import { defineModule } from '../../src/define-module'
-import type { ApplyContext } from '../../src/types'
+import type { ApplyContext, PlanStep } from '../../src/types'
 import { cf } from '../cloudflare-api'
+// Reached through the namespace: an older `cloudflare-api` beside this module
+// then costs it the plan and not the apply, where a named import would not load.
+import * as cloudflareApi from '../cloudflare-api'
 
 // cloudflare-access: a Zero Trust application and the list of principals that
 // may reach it, as repo state instead of dashboard state.
@@ -1187,6 +1190,113 @@ async function storeClientId(
   }
 }
 
+// ── Decisions shared by apply and plan ────────────────────────────────────
+
+/** Why an apply refuses the organisation it found, or undefined. */
+function teamDomainRefusal(
+  declared: string | undefined,
+  live: string,
+  accountId: string,
+): string | undefined {
+  if (declared === undefined || live === '' || live === declared) return undefined
+  return (
+    `refusing to apply: this instance declares teamDomain "${declared}", but the ` +
+    `Zero Trust organisation on account ${accountId} answers "${live}". A ` +
+    `Worker derives the issuer it verifies every assertion against from that value, so ` +
+    `applying over this would leave an application nobody can reach and nothing saying ` +
+    `why. Somebody renamed the team: put the new name in this file.`
+  )
+}
+
+const listApps = (token: string, account: string): Promise<CfApp[]> =>
+  cf<CfApp[]>(token, 'GET', `${account}/access/apps?per_page=500`)
+
+const serviceTokenAbsent = (name: string, heldElsewhere: boolean): string =>
+  `Service token "${name}" does not exist yet. An apply does not create it, ` +
+  (heldElsewhere
+    ? 'and this instance says the token is held elsewhere: mint it where its secret is kept, ' +
+      'then apply again.'
+    : 'because its secret is shown once and only an action may store it: run ' +
+      '`zbc run <env> <this instance> mint`, commit secrets.yaml, and apply again.')
+
+/**
+ * The policies this instance owns. Up to TWO: the people, and the machines.
+ * A bypass declares its one policy and nothing else; the schema has already
+ * refused one that names people or tokens.
+ */
+function declaredPolicies(
+  config: {
+    bypass: boolean
+    policyName: string
+    emails: string[]
+    sessionDuration: string
+    serviceTokenName?: string
+    serviceTokenPolicyName?: string
+  },
+  serviceTokenIds: string[],
+): DeclaredPolicy[] {
+  if (config.bypass) return [{ name: config.policyName, admits: 'everyone' }]
+  const declared: DeclaredPolicy[] = []
+  if (config.emails.length > 0) {
+    declared.push({
+      name: config.policyName,
+      admits: 'emails',
+      emails: config.emails,
+      sessionDuration: config.sessionDuration,
+    })
+  }
+  if (serviceTokenIds.length > 0) {
+    declared.push({
+      name: serviceTokenPolicyNameFor(config),
+      admits: 'service-tokens',
+      tokenIds: serviceTokenIds,
+      sessionDuration: config.sessionDuration,
+    })
+  }
+  return declared
+}
+
+/** An undeclared policy as a line: its name, its decision and whom it admits. */
+function describePolicy(policy: AccessPolicy): string {
+  const admittedBy =
+    policyEmails(policy)?.join(', ') ??
+    policyServiceTokens(policy)
+      ?.map((id) => `service token ${id}`)
+      .join(', ') ??
+    'not by address or service token'
+  return `"${policy.name}" (${policy.decision}, ${admittedBy})`
+}
+
+/**
+ * Settings of an application this module never sends, each with what makes it
+ * worth a line: a value somebody set. The apply's PUT is the whole application,
+ * and Cloudflare's API reference gives a field left out its default and does not
+ * say the old value is kept.
+ */
+const NOT_SENT: Record<string, (value: unknown) => boolean> = {
+  allowed_idps: (v) => Array.isArray(v) && v.length > 0,
+  allow_authenticate_via_warp: (v) => v === true,
+  allow_iframe: (v) => v === true,
+  auto_redirect_to_identity: (v) => v === true,
+  cors_headers: (v) => typeof v === 'object' && v !== null && Object.keys(v).length > 0,
+  custom_deny_message: (v) => typeof v === 'string' && v !== '',
+  custom_deny_url: (v) => typeof v === 'string' && v !== '',
+  custom_non_identity_deny_url: (v) => typeof v === 'string' && v !== '',
+  custom_pages: (v) => Array.isArray(v) && v.length > 0,
+  // Cloudflare lists the domain itself here; more than that was added.
+  destinations: (v) => Array.isArray(v) && v.length > 1,
+  logo_url: (v) => typeof v === 'string' && v !== '',
+  options_preflight_bypass: (v) => v === true,
+  same_site_cookie_attribute: (v) => typeof v === 'string' && !['', 'none'].includes(v),
+  service_auth_401_redirect: (v) => v === true,
+  skip_interstitial: (v) => v === true,
+  tags: (v) => Array.isArray(v) && v.length > 0,
+}
+
+/** One field of an application as a plan shows it. */
+const fieldText = (value: unknown): string =>
+  typeof value === 'string' ? value : (JSON.stringify(value) ?? '(unset)')
+
 export const cloudflareAccessModule = defineModule({
   name: 'cloudflare-access',
   configSchema,
@@ -1272,19 +1382,13 @@ export const cloudflareAccessModule = defineModule({
       const org = await cf<CfOrg>(token, 'GET', `${account}/access/organizations`)
       const live = (org.auth_domain ?? '').trim()
       const normalized = live.toLowerCase()
+      const refusal = teamDomainRefusal(config.teamDomain, normalized, config.accountId)
+      if (refusal) throw new Error(refusal)
       if (config.teamDomain === undefined) {
         console.log(
           `  Zero Trust organisation: ${normalized || '(no team domain)'}; this instance ` +
             `declares no teamDomain, so nothing is compared. Declare it if anything verifies ` +
             `an Access assertion issued by this organisation.`,
-        )
-      } else if (normalized !== '' && normalized !== config.teamDomain) {
-        throw new Error(
-          `refusing to apply: this instance declares teamDomain "${config.teamDomain}", but the ` +
-            `Zero Trust organisation on account ${config.accountId} answers "${normalized}". A ` +
-            `Worker derives the issuer it verifies every assertion against from that value, so ` +
-            `applying over this would leave an application nobody can reach and nothing saying ` +
-            `why. Somebody renamed the team: put the new name in this file.`,
         )
       } else {
         console.log(`  Zero Trust organisation: ${normalized} (matches this instance)`)
@@ -1425,7 +1529,7 @@ export const cloudflareAccessModule = defineModule({
     //    creating the organisation is a console step and is nobody's apply.
     let apps: CfApp[]
     try {
-      apps = await cf<CfApp[]>(token, 'GET', `${account}/access/apps?per_page=500`)
+      apps = await listApps(token, account)
     } catch (cause) {
       throw new Error(
         `refusing to apply: could not list Access applications on account ${config.accountId}: ` +
@@ -1481,12 +1585,7 @@ export const cloudflareAccessModule = defineModule({
       const svc = await findServiceToken(token, account, config.serviceTokenName)
       if (!svc) {
         throw new Error(
-          `Service token "${config.serviceTokenName}" does not exist yet. An apply does not create it, ` +
-            (config.serviceTokenHeldElsewhere
-              ? 'and this instance says the token is held elsewhere: mint it where its secret is kept, ' +
-                'then apply again.'
-              : 'because its secret is shown once and only an action may store it: run ' +
-                '`zbc run <env> <this instance> mint`, commit secrets.yaml, and apply again.'),
+          serviceTokenAbsent(config.serviceTokenName, config.serviceTokenHeldElsewhere === true),
         )
       }
       console.log(`  Service token "${config.serviceTokenName}" (${svc.id}) exists`)
@@ -1502,32 +1601,7 @@ export const cloudflareAccessModule = defineModule({
     //    and each is compared against its OWN idea of a match, so a Service Auth
     //    policy existing cannot make an `everyone` rule beside the addresses
     //    look acceptable.
-    //    A bypass declares its one policy and nothing else; the schema has
-    //    already refused one that names people or tokens.
-    const declared: DeclaredPolicy[] = config.bypass
-      ? [{ name: config.policyName, admits: 'everyone' as const }]
-      : [
-          ...(config.emails.length > 0
-            ? [
-                {
-                  name: config.policyName,
-                  admits: 'emails' as const,
-                  emails: config.emails,
-                  sessionDuration: config.sessionDuration,
-                },
-              ]
-            : []),
-          ...(serviceTokenIds.length > 0
-            ? [
-                {
-                  name: serviceTokenPolicyNameFor(config),
-                  admits: 'service-tokens' as const,
-                  tokenIds: serviceTokenIds,
-                  sessionDuration: config.sessionDuration,
-                },
-              ]
-            : []),
-        ]
+    const declared = declaredPolicies(config, serviceTokenIds)
 
     const actual = await cf<AccessPolicy[]>(
       token,
@@ -1585,13 +1659,7 @@ export const cloudflareAccessModule = defineModule({
     const remaining: AccessPolicy[] = []
     let deleted = 0
     for (const policy of plan.undeclared) {
-      const admittedBy =
-        policyEmails(policy)?.join(', ') ??
-        policyServiceTokens(policy)
-          ?.map((id) => `service token ${id}`)
-          .join(', ') ??
-        'not by address or service token'
-      const description = `"${policy.name}" (${policy.decision}, ${admittedBy})`
+      const description = describePolicy(policy)
       if (config.allowDelete) {
         await cf(token, 'DELETE', `${account}/access/apps/${app.id}/policies/${policy.id}`)
         deleted++
@@ -1647,6 +1715,173 @@ export const cloudflareAccessModule = defineModule({
       // What is still undeclared AFTER this apply, not what was before it.
       undeclared: remaining.map((policy) => `${policy.name} (${policy.decision})`),
       changed: appChanged || rewrote || deleted > 0 || orgRenamed || idpsCreated > 0,
+    }
+  },
+  async plan(config, ctx) {
+    const read = cloudflareApi.planTokenFor(config.apiToken, ctx)
+    const token = read.token
+    const account = `/accounts/${config.accountId}`
+    const domain = normalizeDomain(config.domain)
+    const steps: PlanStep[] = cloudflareApi.standInStep(read)
+
+    if (typeof config.serviceTokenSecret === 'string') {
+      ctx.secret(config.serviceTokenSecret, { field: 'serviceTokenSecret' })
+    }
+    // An id that only an apply produces: the policy that names it can't be compared.
+    let unknownTokens = 0
+    const referencedTokenIds = config.serviceTokens.map((ref, index) => {
+      try {
+        return ctx.output(ref, `serviceTokens[${index}]`)
+      } catch (err) {
+        if (!cloudflareApi.isUnknownOutput(err)) throw err
+        unknownTokens += 1
+        return `the id from ${ref.from}`
+      }
+    })
+
+    // The organisation: read for what an apply would refuse, or rename.
+    if (config.teamDomain !== undefined || config.orgName !== undefined) {
+      try {
+        const org = await cf<CfOrg>(token, 'GET', `${account}/access/organizations`)
+        const live = (org.auth_domain ?? '').trim().toLowerCase()
+        const refusal = teamDomainRefusal(config.teamDomain, live, config.accountId)
+        if (refusal) steps.push({ action: 'unknown', what: 'an apply would fail', why: refusal })
+        const name = (org.name ?? '').trim()
+        if (config.orgName !== undefined && name !== config.orgName && live === '') {
+          // An apply refuses a rename it would have to invent the team domain for.
+          steps.push({
+            action: 'unknown',
+            what: 'an apply would fail',
+            why: 'the organisation reports no auth_domain, so it cannot be renamed yet',
+          })
+        } else if (config.orgName !== undefined && name !== config.orgName) {
+          steps.push({
+            action: 'change',
+            what: 'organisation name',
+            from: name || '(unnamed)',
+            to: config.orgName,
+          })
+        }
+      } catch (err) {
+        steps.push({
+          action: 'unknown',
+          what: 'Zero Trust organisation',
+          why: (err as Error).message,
+        })
+      }
+    }
+
+    // Identity providers: only a declared one is ever added.
+    try {
+      const actual = await cf<IdentityProvider[]>(
+        token,
+        'GET',
+        `${account}/access/identity_providers`,
+      )
+      const providers = planIdentityProviders({ declared: config.identityProviders, actual })
+      for (const type of providers.create) {
+        steps.push({ action: 'create', what: `sign-in method ${type}` })
+      }
+    } catch (err) {
+      if (config.identityProviders.length > 0) throw err
+    }
+
+    const found = findApp(await listApps(token, account), { name: config.name, domain })
+    const body = appBody({ ...config, domain })
+    const what = `application "${config.name}" on ${domain}`
+    if (!found) {
+      steps.push({ action: 'create', what })
+    } else {
+      const live = found.app as unknown as Record<string, unknown>
+      const differing = appDiffers(body, live)
+      for (const key of differing) {
+        steps.push({
+          action: 'change',
+          what: `${what}: ${key}`,
+          from: fieldText(live[key]),
+          to: fieldText(body[key]),
+        })
+      }
+      if (differing.length === 0) steps.push({ action: 'keep', what, why: 'as declared' })
+      for (const [key, isSet] of Object.entries(NOT_SENT)) {
+        if (key in body || !isSet(live[key])) continue
+        steps.push({
+          action: 'unknown',
+          what: `${what}: ${key}`,
+          from: fieldText(live[key]),
+          why:
+            'set on the application and not declared here. An apply sends the whole application ' +
+            'without it, so it may return to its default',
+        })
+      }
+    }
+
+    let mintedTokenId = ''
+    let clientId = ''
+    if (config.serviceTokenName !== undefined) {
+      const svc = await findServiceToken(token, account, config.serviceTokenName)
+      if (!svc) {
+        throw new Error(
+          serviceTokenAbsent(config.serviceTokenName, config.serviceTokenHeldElsewhere === true),
+        )
+      }
+      mintedTokenId = svc.id
+      clientId = svc.client_id
+    }
+
+    const declared = declaredPolicies(config, [
+      ...referencedTokenIds,
+      ...(mintedTokenId ? [mintedTokenId] : []),
+    ])
+    // A new application holds no policy yet, so there is none to read.
+    const actual = found
+      ? await cf<AccessPolicy[]>(token, 'GET', `${account}/access/apps/${found.app.id}/policies`)
+      : []
+    const plan = planPolicies({ declared, actual })
+
+    for (const step of plan.plans) {
+      const policy = `policy "${step.declared.name}"`
+      if (step.action === 'create') {
+        steps.push({ action: 'create', what: policy, to: `admits ${admits(step.declared)}` })
+      } else if (step.declared.admits === 'service-tokens' && unknownTokens > 0) {
+        steps.push({
+          action: 'unknown',
+          what: policy,
+          why: 'it names a service token whose id exists only after an apply',
+        })
+      } else if (step.action === 'update') {
+        steps.push({
+          action: 'change',
+          what: policy,
+          from: step.reason,
+          to: `admits ${admits(step.declared)}`,
+        })
+      } else {
+        steps.push({ action: 'keep', what: policy, why: `admits ${admits(step.declared)}` })
+      }
+    }
+    for (const policy of plan.undeclared) {
+      steps.push(
+        config.allowDelete
+          ? { action: 'delete', what: `policy ${describePolicy(policy)}`, why: 'undeclared' }
+          : {
+              action: 'keep',
+              what: `policy ${describePolicy(policy)}`,
+              why: 'declared nowhere; allowDelete is off',
+            },
+      )
+    }
+
+    return {
+      steps,
+      outputs: {
+        appDomain: domain,
+        teamDomain: config.teamDomain ?? '',
+        emails: [...config.emails],
+        ...(found ? { appId: found.app.id } : {}),
+        ...(found?.app.aud ? { aud: found.app.aud } : {}),
+        ...(mintedTokenId ? { serviceTokenId: mintedTokenId, clientId } : {}),
+      },
     }
   },
   actions: {
