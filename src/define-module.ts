@@ -2,6 +2,7 @@ import type { z } from 'zod'
 import { ensureApplyContext, handlesLeftStanding, isLeftStanding } from './context'
 import type {
   ActionDeclaration,
+  AppDeclaration,
   ApplyFn,
   BoundAction,
   BoundDestroyFn,
@@ -26,6 +27,8 @@ interface DefineModuleOptions<TConfig extends z.ZodType, TOutputs extends z.ZodT
   ready?: ReadinessDeclaration<z.infer<TConfig>, z.infer<TOutputs>>
   /** Operator-invoked verbs, by name; see `ActionDeclaration`. */
   actions?: Record<string, ActionDeclaration<z.infer<TConfig>>>
+  /** New code for what is there already, for `zbc deploy` and `zbc live`. */
+  app?: AppDeclaration<z.infer<TConfig>>
   /** Which outputs are credentials, and on what cadence; see `SecretOutputs`. */
   secretOutputs?: SecretOutputs<z.infer<TOutputs>>
 }
@@ -119,6 +122,15 @@ export function defineModule<TConfig extends z.ZodType, TOutputs extends z.ZodTy
     // Same normalization, same reason: an action body is a module body, and
     // it reaches its credential and its imports exactly as `apply` does.
     actions: opts.actions && bindActions(opts.actions),
+    ...(opts.app
+      ? {
+          app: {
+            deploy: (config, ctx, target) =>
+              opts.app!.deploy(config, ensureApplyContext(ctx), target),
+            live: (config, ctx, target) => opts.app!.live(config, ensureApplyContext(ctx), target),
+          },
+        }
+      : {}),
     // A declaration, not behaviour: the engine reads it, the module body never
     // does. Carried verbatim so `undefined` stays absent rather than becoming a
     // present-but-empty key the engine would have to special-case.

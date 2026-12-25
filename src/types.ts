@@ -90,6 +90,58 @@ export interface ActionDeclaration<TConfig> {
   run: ActionFn<TConfig>
 }
 
+/** What the operator asked about, for a sentence that says what to run instead. */
+export interface AppTarget {
+  env: string
+  /** The instance's name. */
+  app: string
+}
+
+/** One version of an app's code, as `zbc live` reports it. */
+export interface LiveVersion {
+  /** The provider's own id of it. */
+  version: string
+  /** The commit written down with it, or null when none was. */
+  commit: string | null
+  /** It was applied from a checkout with uncommitted changes. */
+  dirty: boolean
+  /** When it went live. */
+  since: string
+  /** The command that put it there, or null when that was not zbc. */
+  by: 'zbc deploy' | 'zbc apply' | null
+}
+
+export interface AppLive {
+  worker: string
+  /** What is live: one version, or each of those live at once. */
+  live: LiveVersion[]
+  /** What was live before the live one first went live; null when not known. */
+  before: LiveVersion | null
+  /** All of it in one sentence. */
+  summary: string
+}
+
+/**
+ * New code for an app that is there already
+ * ([ADR-0033](../../../../../docs/adr/0033-new-code-goes-live-by-a-verb-that-can-change-nothing-else.md)).
+ *
+ * `deploy` puts the checkout's commit live and changes nothing else; `live`
+ * only reads. The context's `secret` and `output` throw, because neither verb
+ * opens a secrets file or applies an import. What goes wrong is thrown as an
+ * `Error` whose message is one sentence (`detail`, a string on it, holds the
+ * rest), and what `deploy` returns is one sentence too.
+ */
+export interface AppDeclaration<TConfig> {
+  deploy: (config: TConfig, ctx: ApplyContext, target: AppTarget) => Promise<string>
+  live: (config: TConfig, ctx: ApplyContext, target: AppTarget) => Promise<AppLive>
+}
+
+/** A published `app`, bound the way `apply` is. */
+export interface BoundApp<TConfig> {
+  deploy: (config: TConfig, ctx: ApplyContextInput, target: AppTarget) => Promise<string>
+  live: (config: TConfig, ctx: ApplyContextInput, target: AppTarget) => Promise<AppLive>
+}
+
 /**
  * The proof that a just-created resource is USABLE, not merely created.
  *
@@ -346,6 +398,8 @@ export interface ModuleDefinition<TConfig extends z.ZodType, TOutputs extends z.
   /** Operator-invoked verbs, by name; see `ActionDeclaration`. Absent on
    * almost every module, and a module that declares none pays nothing. */
   actions?: Record<string, BoundAction<z.infer<TConfig>>>
+  /** See `AppDeclaration`. Absent on a module that deploys no code of its own. */
+  app?: BoundApp<z.infer<TConfig>>
   /** See `SecretOutputs`. Absent on every module that emits no credential. */
   secretOutputs?: SecretOutputs<z.infer<TOutputs>>
   instance: (opts: InstanceOptions<TConfig>) => ModuleInstance<TOutputs>

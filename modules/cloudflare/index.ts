@@ -4,7 +4,7 @@ import * as os from 'node:os'
 import { execSync, spawn, spawnSync } from 'node:child_process'
 import { z } from 'zod'
 import { defineModule } from '../../src/define-module'
-import type { ApplyContext, PlanStep } from '../../src/types'
+import type { AppLive, AppTarget, ApplyContext, LiveVersion, PlanStep } from '../../src/types'
 
 /**
  * cloudflare: deploys a Cloudflare Worker (optionally with static assets, a
@@ -181,17 +181,44 @@ function wranglerInterruptible(
 }
 
 /**
- * Whether this wrangler uploads secrets with the deploy itself
- * (`wrangler deploy --secrets-file`), read from its own help rather than from
- * a version number, since `^4.0.0` lets a project lock any 4.x. A wrangler that
- * cannot say (the help run fails) is treated as one without it: the apply then
- * pushes secrets after the deploy, as every version before this one did.
+ * What `wrangler deploy --help` says, read for the flags it has rather than
+ * judged from a version number, since `^4.0.0` lets a project lock any 4.x:
+ * `--secrets-file` (secrets upload with the deploy itself), `--tag` and
+ * `--message`. A wrangler that cannot say (the help run fails) is treated as
+ * one without them: the apply then pushes secrets after the deploy, as every
+ * version before this one did.
  */
-function deployTakesSecretsFile(workdir: string, env: NodeJS.ProcessEnv): boolean {
+function deployHelp(workdir: string, env: NodeJS.ProcessEnv): string {
   try {
-    return wrangler(workdir, ['deploy', '--help'], env).includes('--secrets-file')
+    return wrangler(workdir, ['deploy', '--help'], env)
   } catch {
-    return false
+    return ''
+  }
+}
+
+/** The checkout's commit, and whether its files differ from it; undefined outside git. */
+function gitCommit(
+  projectRoot: string,
+  untracked = true,
+): { head: string; dirty: boolean } | undefined {
+  const git = (command: string): string =>
+    execSync(command, {
+      cwd: projectRoot,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim()
+  let head: string
+  try {
+    head = git('git rev-parse HEAD')
+  } catch {
+    return undefined
+  }
+  try {
+    const flag = untracked ? '' : ' --untracked-files=no'
+    return { head, dirty: git(`git status --porcelain${flag}`) !== '' }
+  } catch {
+    // A repository whose status cannot be read still has a HEAD worth reporting.
+    return { head, dirty: false }
   }
 }
 
@@ -211,34 +238,14 @@ function resolveDeployId(projectRoot: string, varName: string): string {
   const fromCi = process.env.GITHUB_SHA?.trim()
   if (fromCi) return fromCi
 
-  let head: string
-  try {
-    head = execSync('git rev-parse HEAD', {
-      cwd: projectRoot,
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'ignore'],
-    }).trim()
-  } catch {
+  const commit = gitCommit(projectRoot)
+  if (!commit) {
     throw new Error(
       `deployIdVar is set (${varName}) but this deploy has no id: GITHUB_SHA is unset and \`git rev-parse HEAD\` failed in ${projectRoot}. ` +
         `Deploy from CI, from a git checkout, or drop deployIdVar.`,
     )
   }
-
-  let dirty = false
-  try {
-    dirty =
-      execSync('git status --porcelain', {
-        cwd: projectRoot,
-        encoding: 'utf8',
-        stdio: ['ignore', 'pipe', 'ignore'],
-      }).trim() !== ''
-  } catch {
-    // A repository whose status cannot be read still has a HEAD worth
-    // reporting; treating that as clean is the same answer as before this
-    // check existed.
-  }
-  return dirty ? `${head}-dirty-${Date.now()}` : head
+  return commit.dirty ? `${commit.head}-dirty-${Date.now()}` : commit.head
 }
 
 const buildSchema = z.object({
@@ -1182,267 +1189,878 @@ function routesOfDeploy(
   })
 }
 
+/** The generated copy of the config a deploy reads, when one is needed. */
+interface PreparedConfig {
+  /** The config a build wrote and pointed at, when there is one. */
+  built: string | undefined
+  generatedConfig: string | undefined
+  /** `generatedConfig` is a copy of the built one, which has no `env` to select. */
+  builtConfig: boolean
+  declaredDomains: string[] | undefined
+}
+
+/**
+ * Write the config `apply` and `deploy` hand wrangler, where the package's own
+ * will not do: bindings or zoned routes to patch in. The caller deletes it.
+ */
+function prepareConfig(
+  config: { workdir: string; wranglerEnv?: string; pruneCustomDomains: boolean },
+  workdir: string,
+  bindings: ResolvedBinding[],
+  routes: WranglerRoute[],
+): PreparedConfig {
+  const routesInConfig = routes.some(zonedRoute)
+  const built = builtConfigOf(workdir, config.wranglerEnv)
+  const prepared: PreparedConfig = {
+    built,
+    generatedConfig: undefined,
+    builtConfig: false,
+    declaredDomains: undefined,
+  }
+  if (bindings.length === 0 && !routesInConfig && !config.pruneCustomDomains) return prepared
+  const configPath = built ?? patchableConfigOf(workdir)
+  if (!configPath) throw new Error(needsPatchableConfig(config.workdir))
+  prepared.builtConfig = built !== undefined
+  const parsed = readWranglerJson(configPath)
+  const blockEnv = prepared.builtConfig ? undefined : config.wranglerEnv
+  if (config.pruneCustomDomains) {
+    prepared.declaredDomains = declaredCustomDomains(parsed, blockEnv)
+  }
+  if (bindings.length > 0 || routesInConfig) {
+    patchBindings(parsed, bindings, blockEnv)
+    if (routesInConfig) patchRoutes(parsed, routes, blockEnv)
+    prepared.generatedConfig = generatedConfigPath(configPath, parsed)
+    fs.writeFileSync(prepared.generatedConfig, JSON.stringify(parsed, null, 2))
+  }
+  return prepared
+}
+
+/** Which config, environment and script a wrangler upload is aimed at. */
+function targetArgs(
+  config: { wranglerEnv?: string; workerName?: string },
+  { generatedConfig, builtConfig }: PreparedConfig,
+): string[] {
+  const args: string[] = []
+  if (generatedConfig) args.push('--config', generatedConfig)
+  if (config.wranglerEnv && !(builtConfig && generatedConfig)) {
+    args.push('--env', config.wranglerEnv)
+  }
+  if (config.workerName) args.push('--name', config.workerName)
+  return args
+}
+
+// ── New code for a Worker that is there (`zbc deploy`, `zbc live`) ────────
+
+/** Why `deploy` or `live` stopped: one sentence, and the rest apart. */
+function stop(sentence: string, cause?: unknown): Error {
+  const detail = cause instanceof Error ? cause.message : undefined
+  return Object.assign(new Error(sentence), detail ? { detail } : {})
+}
+
+const short = (commit: string): string => commit.slice(0, 12)
+
+/** The one key `deploy` and `live` use; an instance's `apiToken` is passed over. */
+function ownToken(): string {
+  const token = process.env.CLOUDFLARE_API_TOKEN?.trim()
+  if (!token) {
+    throw stop(
+      'CLOUDFLARE_API_TOKEN is not in the environment: set it to a token with Workers Scripts: Edit and run this again (no secrets file is opened for it).',
+    )
+  }
+  return token
+}
+
+interface Deployment {
+  created_on: string
+  annotations?: Record<string, string>
+  versions: Array<{ version_id: string; percentage: number }>
+}
+
+type Binding = { type: string; name: string; [key: string]: unknown }
+
+interface Version {
+  annotations?: Record<string, string>
+  resources?: {
+    bindings?: Binding[]
+    script_runtime?: { compatibility_date?: string; compatibility_flags?: string[] }
+  }
+}
+
+/** The reads of one Worker, and the one write `deploy` makes. */
+function workerApi(apiToken: string, accountId: string, script: string) {
+  const root = `/accounts/${accountId}/workers/scripts/${encodeURIComponent(script)}`
+  return {
+    /** The ten newest, newest first; none for a Worker that is not there. */
+    async deployments(): Promise<Deployment[]> {
+      try {
+        const got = await getResult<{ deployments?: Deployment[] }>(apiToken, `${root}/deployments`)
+        return got.deployments ?? []
+      } catch (err) {
+        if (/\b(10007|10090)\b/.test((err as Error).message)) return []
+        throw stop(`Cloudflare would not say what is live in ${script}.`, err)
+      }
+    },
+    async version(id: string): Promise<Version> {
+      try {
+        return await getResult<Version>(apiToken, `${root}/versions/${id}`)
+      } catch (err) {
+        throw stop(`Cloudflare would not describe version ${id} of ${script}.`, err)
+      }
+    },
+    async crons(): Promise<string[]> {
+      try {
+        const got = await getResult<{ schedules?: Array<{ cron: string }> }>(
+          apiToken,
+          `${root}/schedules`,
+        )
+        return (got.schedules ?? []).map((each) => each.cron)
+      } catch (err) {
+        throw stop(`Cloudflare would not list the crons of ${script}.`, err)
+      }
+    },
+    async switchTo(versionId: string, message: string): Promise<void> {
+      const res = await fetch(`https://api.cloudflare.com/client/v4${root}/deployments`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${apiToken}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          strategy: 'percentage',
+          versions: [{ version_id: versionId, percentage: 100 }],
+          annotations: { 'workers/message': message },
+        }),
+      })
+      const body = (await res.json().catch(() => null)) as {
+        success?: boolean
+        errors?: Array<{ code?: number; message?: string }>
+      } | null
+      if (!res.ok || !body?.success) {
+        const said = (body?.errors ?? []).map((e) => `${e.code ?? ''} ${e.message ?? ''}`.trim())
+        throw new Error(
+          `POST deployments answered ${res.status}${said.length ? `: ${said.join('; ')}` : ''}`,
+        )
+      }
+    },
+  }
+}
+
+const serving = (deployment: Deployment | undefined) =>
+  (deployment?.versions ?? []).filter((each) => each.percentage > 0)
+
+/** The one version a deployment serves, or undefined when it serves two. */
+const only = (deployment: Deployment | undefined): string | undefined => {
+  const versions = serving(deployment)
+  return versions.length === 1 ? versions[0]!.version_id : undefined
+}
+
+const commitOf = (version: Version): { commit: string | null; dirty: boolean } => {
+  const match = version.annotations?.['workers/tag']?.match(/^([0-9a-f]{40,64})(-dirty)?$/)
+  return { commit: match?.[1] ?? null, dirty: match?.[2] !== undefined }
+}
+
+/** The named environment's block, or the whole config without one. */
+const envBlockOf = (
+  config: Record<string, any> | undefined,
+  wranglerEnv: string | undefined,
+): Record<string, any> | undefined => (wranglerEnv ? config?.env?.[wranglerEnv] : config)
+
+/** A value with its object keys in one order, so two of them compare as text. */
+const stable = (value: unknown): string =>
+  JSON.stringify(value, (_key, each: unknown) =>
+    each && typeof each === 'object' && !Array.isArray(each)
+      ? Object.fromEntries(Object.entries(each).toSorted(([a], [b]) => a.localeCompare(b)))
+      : each,
+  )
+
+const kindOf = (binding: Binding): string =>
+  binding.type === 'secret_text'
+    ? 'secret'
+    : binding.type === 'plain_text' || binding.type === 'json'
+      ? 'var'
+      : 'binding'
+
+/**
+ * How the uploaded version is tied differently from the live one, by name and
+ * never by value. `skip` is what zbc sets itself.
+ */
+function differences(
+  live: Version,
+  next: Version,
+  secretNames: string[],
+  skip: string | undefined,
+): string[] {
+  const byName = (version: Version) =>
+    new Map(
+      (version.resources?.bindings ?? [])
+        .filter((binding) => binding.name !== skip)
+        .map((binding) => [binding.name, binding]),
+    )
+  const before = byName(live)
+  const after = byName(next)
+  const found: string[] = []
+  for (const [name, binding] of after) {
+    const old = before.get(name)
+    if (!old) found.push(`${kindOf(binding)} ${name} is new`)
+    else if (stable(old) !== stable(binding)) found.push(`${kindOf(binding)} ${name} is different`)
+  }
+  for (const [name, binding] of before) {
+    if (!after.has(name)) found.push(`${kindOf(binding)} ${name} is missing`)
+  }
+  for (const name of secretNames) {
+    // One that was live and is gone is said to be missing already.
+    if (after.get(name)?.type !== 'secret_text' && (after.has(name) || !before.has(name))) {
+      found.push(`secret ${name} is not there`)
+    }
+  }
+  const runtime = (version: Version) => version.resources?.script_runtime ?? {}
+  if (runtime(live).compatibility_date !== runtime(next).compatibility_date) {
+    found.push('the compatibility date is different')
+  }
+  const flags = (version: Version) =>
+    stable((runtime(version).compatibility_flags ?? []).toSorted())
+  if (flags(live) !== flags(next)) found.push('the compatibility flags are different')
+  return found
+}
+
+/**
+ * Bindings wrangler could create a resource for: `versions upload` makes the
+ * bucket, queue, database or namespace a config declares and the account lacks.
+ * By config key: the binding's type at Cloudflare, and for one found by name,
+ * the config's field for that name and the live binding's.
+ */
+const PROVISIONED: Array<[key: string, type: string, field?: string, liveField?: string]> = [
+  ['kv_namespaces', 'kv_namespace'],
+  ['d1_databases', 'd1'],
+  ['flagship', 'flagship'],
+  ['r2_buckets', 'r2_bucket', 'bucket_name', 'bucket_name'],
+  ['queues.producers', 'queue', 'queue', 'queue_name'],
+  ['ai_search_namespaces', 'ai_search_namespace', 'namespace', 'namespace'],
+  ['agent_memory', 'agent_memory', 'namespace', 'namespace'],
+  ['dispatch_namespaces', 'dispatch_namespace', 'namespace', 'namespace'],
+]
+
+/** Those the live version does not have, or has on something else, by name. */
+function undeployedBindings(block: Record<string, any> | undefined, live: Version): string[] {
+  const found: string[] = []
+  for (const [key, type, field, liveField] of PROVISIONED) {
+    const declared: unknown = key.split('.').reduce<any>((at, part) => at?.[part], block)
+    for (const entry of Array.isArray(declared) ? declared : []) {
+      const old = live.resources?.bindings?.find(
+        (each) => each.type === type && each.name === entry.binding,
+      )
+      if (!old) found.push(`binding ${entry.binding} is new`)
+      else if (field && entry[field] && entry[field] !== old[liveField!]) {
+        found.push(`binding ${entry.binding} is different`)
+      }
+    }
+  }
+  return found
+}
+
+type CloudflareConfig = z.infer<typeof cloudflareConfigSchema>
+
+/**
+ * The checkout's commit, live in the Worker that is there already, or a stop in
+ * one sentence. Everything it prints goes to stderr.
+ */
+async function deployApp(
+  config: CloudflareConfig,
+  ctx: ApplyContext,
+  { env: zbcEnv, app }: AppTarget,
+): Promise<string> {
+  const applyIt = `zbc apply ${zbcEnv} ${app}`
+  const workdir = path.resolve(ctx.projectRoot, config.workdir)
+  const source = wranglerConfigOf(workdir)
+  const refuseContainers = (read: Record<string, any> | undefined) => {
+    if (read?.containers?.length) {
+      throw stop(
+        `${app} has containers, which an upload of a version neither builds nor rolls: run \`${applyIt}\` instead.`,
+      )
+    }
+  }
+
+  // 1. Every refusal that needs nothing built.
+  refuseContainers(envBlockOf(source, config.wranglerEnv))
+  const commit = gitCommit(ctx.projectRoot, false)
+  if (!commit) {
+    throw stop('This folder is not a git checkout with a commit: run zbc deploy from one.')
+  }
+  if (commit.dirty) {
+    throw stop(
+      'Tracked files have uncommitted changes: commit or stash them, then run zbc deploy again.',
+    )
+  }
+  const { head } = commit
+  const token = ownToken()
+  if (config.deployCheck && !config.deployIdVar) throw stop(DEPLOY_CHECK_WITHOUT_ID)
+  const vars = config.workerVars.map((entry) => resolveWorkerValue(entry, ctx, 'workerVars'))
+  const ownId = config.deployIdVar && !vars.some((v) => v.name === config.deployIdVar)
+  if (ownId) vars.push({ name: config.deployIdVar!, value: head })
+  const bindings = [
+    ...config.r2Bindings.map((entry) => resolveR2Binding(entry, ctx)),
+    ...config.bindings.map((entry) => resolveBinding(entry, ctx)),
+  ]
+  const headers = Object.fromEntries(
+    Object.entries(config.deployCheck?.headers ?? {}).map(([name, value]) => [
+      name,
+      typeof value === 'string'
+        ? value
+        : ctx.secret(value.secret, { field: `deployCheck.headers.${name}` }),
+    ]),
+  )
+  const name = scriptNameOf(source, config.workerName, config.wranglerEnv)
+  if (!name) {
+    throw stop(
+      `No wrangler config in ${config.workdir} names the Worker: name it there or set workerName on ${app}.`,
+    )
+  }
+  const api = workerApi(token, config.accountId, name)
+
+  // 2 and 3. What is live, against the checkout's commit.
+  const current = (await api.deployments())[0]
+  if (!current) {
+    throw stop(
+      `There is no Worker ${name} with anything live: run \`${applyIt}\` for the first deploy.`,
+    )
+  }
+  const liveId = only(current)
+  if (!liveId) {
+    throw stop(
+      `Two versions of ${name} are live at once: finish or undo that rollout in Cloudflare, then run zbc deploy again.`,
+    )
+  }
+  const live = await api.version(liveId)
+  if (live.annotations?.['workers/tag'] === head) {
+    return `Commit ${short(head)} is already live in ${name}: nothing was built or uploaded.`
+  }
+  const origin = config.deployCheck && (await originOf(config, source, token, name, applyIt))
+
+  // 4. The build, without the keys: a migration inside it fails here.
+  const account = { CLOUDFLARE_ACCOUNT_ID: config.accountId }
+  if (config.build) {
+    const buildCwd = path.resolve(ctx.projectRoot, config.build.cwd ?? config.workdir)
+    const buildEnv = Object.fromEntries(
+      Object.entries({ ...process.env, ...account }).filter(
+        ([key]) =>
+          !key.startsWith('SOPS_') &&
+          ![
+            'CLOUDFLARE_API_TOKEN',
+            'ACTIONS_ID_TOKEN_REQUEST_URL',
+            'ACTIONS_ID_TOKEN_REQUEST_TOKEN',
+            'ZBC_KEY_BROKER_TOKEN',
+          ].includes(key),
+      ),
+    )
+    console.error(`  Building: ${config.build.command}`)
+    try {
+      execSync(config.build.command, { cwd: buildCwd, stdio: ['ignore', 2, 2], env: buildEnv })
+    } catch (err) {
+      throw stop('The build failed: nothing was uploaded, and what was live still is.', err)
+    }
+  }
+
+  // 5. A version that serves nobody.
+  const unchanged = 'nothing was switched, and what was live still is'
+  let versionId: string
+  let declared: Record<string, any> | undefined
+  let prepared: PreparedConfig | undefined
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'zbc-deploy-'))
+  const cleanup = () => {
+    fs.rmSync(scratch, { recursive: true, force: true })
+    if (prepared?.generatedConfig) fs.rmSync(prepared.generatedConfig, { force: true })
+  }
+  try {
+    // Routes are not a version's, so none are resolved or written here.
+    prepared = prepareConfig({ ...config, pruneCustomDomains: false }, workdir, bindings, [])
+    declared = prepared.built ? readWranglerJson(prepared.built) : source
+    if (prepared.built) {
+      refuseContainers(declared)
+      if (!config.workerName && declared?.name !== name) {
+        throw stop(
+          `The build names another Worker than ${name}: ${unchanged}; run \`${applyIt}\` instead.`,
+        )
+      }
+    }
+    const uploading = prepared.generatedConfig
+      ? readWranglerJson(prepared.generatedConfig)
+      : declared
+    const undeployed = undeployedBindings(
+      prepared.built ? uploading : envBlockOf(uploading, config.wranglerEnv),
+      live,
+    )
+    if (undeployed.length > 0) {
+      throw stop(
+        `Nothing was uploaded, because ${undeployed.join(', ')}: run \`${applyIt}\` to change that.`,
+      )
+    }
+    const output = path.join(scratch, 'wrangler-output.ndjson')
+    const args = ['versions', 'upload', ...targetArgs(config, prepared)]
+    for (const each of vars) args.push('--var', `${each.name}:${each.value}`)
+    args.push('--tag', head, '--message', `zbc deploy ${short(head)}`)
+    console.error(`  Uploading a version of ${name} that serves nobody yet`)
+    const said = await wranglerInterruptible(
+      workdir,
+      args,
+      {
+        ...process.env,
+        ...account,
+        CLOUDFLARE_API_TOKEN: token,
+        WRANGLER_OUTPUT_FILE_PATH: output,
+      },
+      cleanup,
+    )
+    console.error(said.trim())
+    const uploaded = (fs.existsSync(output) ? fs.readFileSync(output, 'utf8') : '')
+      .split('\n')
+      .filter(Boolean)
+      .map((line) => JSON.parse(line) as { type?: string; version_id?: string })
+      .find((entry) => entry.type === 'version-upload')?.version_id
+    if (!uploaded) {
+      throw stop(`wrangler did not say which version it uploaded: ${unchanged}.`)
+    }
+    versionId = uploaded
+  } catch (err) {
+    if ((err as Error).message.startsWith('wrangler ')) {
+      throw stop(`The upload failed: ${unchanged}.`, err)
+    }
+    throw err
+  } finally {
+    cleanup()
+  }
+
+  // 6. Tied to the same things as the live one, or not switched to.
+  const found = differences(
+    live,
+    await api.version(versionId),
+    config.workerSecrets.map((entry) => (typeof entry === 'string' ? entry : entry.name)),
+    ownId ? config.deployIdVar : undefined,
+  )
+  // A config that declares no crons leaves those at Cloudflare alone.
+  const block = prepared?.built ? declared : envBlockOf(source, config.wranglerEnv)
+  const crons: string[] | undefined = block?.triggers?.crons ?? declared?.triggers?.crons
+  if (crons && stable(crons.toSorted()) !== stable((await api.crons()).toSorted())) {
+    found.push('the crons are different')
+  }
+  if (found.length > 0) {
+    throw stop(
+      `Nothing live was changed, because ${found.join(', ')}: run \`${applyIt}\` to change that.`,
+    )
+  }
+
+  // 7. The switch.
+  if (only((await api.deployments())[0]) !== liveId) {
+    throw stop(
+      `What is live in ${name} changed while this ran, so nothing was switched: run zbc deploy again.`,
+    )
+  }
+  const nowLive = async (): Promise<string> => {
+    const versions = serving((await api.deployments())[0])
+    const described = await Promise.all(
+      versions.map(async ({ version_id }) => {
+        const { commit: told } = commitOf(await api.version(version_id))
+        return told ? `commit ${short(told)}` : 'a version with no commit written down'
+      }),
+    )
+    return described.join(' and ') || 'nothing'
+  }
+  try {
+    await api.switchTo(versionId, `zbc deploy ${short(head)}`)
+  } catch (err) {
+    const now = await nowLive().catch(() => undefined)
+    throw stop(
+      `The switch to commit ${short(head)} failed, ${now ? `and ${now} is live in ${name} now` : `and what is live in ${name} could not be read`}.`,
+      err,
+    )
+  }
+  const readBack = only((await api.deployments().catch(() => []))[0])
+  if (readBack !== versionId) {
+    throw stop(
+      `Cloudflare took the switch to commit ${short(head)} but does not show it as live in ${name}: run \`zbc live ${zbcEnv} ${app}\`.`,
+    )
+  }
+  if (config.deployCheck) {
+    const url = `${origin}${config.deployCheck.path}`
+    const expected = vars.find((v) => v.name === config.deployIdVar)!.value
+    console.error(`  Waiting for ${url} to name ${expected}`)
+    try {
+      await awaitServed({
+        url,
+        expected,
+        headers,
+        timeoutMs: config.deployCheck.timeoutMs,
+        intervalMs: config.deployCheck.intervalMs,
+        consecutive: config.deployCheck.consecutive,
+      })
+    } catch (err) {
+      throw stop(
+        `Commit ${short(head)} is switched live in ${name}, but deployCheck did not see it answer.`,
+        err,
+      )
+    }
+  }
+  return `Commit ${short(head)} is now live in ${name}.`
+}
+
+/** Where `deployCheck` asks, found before anything is built: as `apply` would. */
+async function originOf(
+  config: CloudflareConfig,
+  source: Record<string, any> | undefined,
+  token: string,
+  name: string,
+  applyIt: string,
+): Promise<string> {
+  if (config.deployCheck!.origin) return config.deployCheck!.origin.replace(/\/$/, '')
+  const patterns = config.routes.map((entry) => (typeof entry === 'string' ? entry : entry.pattern))
+  const block = envBlockOf(source, config.wranglerEnv)
+  const declared = routesOfDeploy(config.routes, source, config.wranglerEnv)
+  if ((block?.workers_dev ?? source?.workers_dev) !== true && declared.length > 0) {
+    const url = routeUrl(patterns)
+    if (url) return url
+  } else if ((block?.workers_dev ?? source?.workers_dev) !== false) {
+    const { subdomain } = await getResult<{ subdomain: string }>(
+      token,
+      `/accounts/${config.accountId}/workers/subdomain`,
+    ).catch((err: unknown) => {
+      throw stop(
+        `Cloudflare would not say where ${name} answers: set deployCheck.origin and run this again.`,
+        err,
+      )
+    })
+    return `https://${name}.${subdomain}.workers.dev`
+  }
+  throw stop(
+    `deployCheck has nowhere to ask: set deployCheck.origin to where the Worker answers, or run \`${applyIt}\`.`,
+  )
+}
+
+/** Which commit is live, since when and by which command, and the one before. */
+async function liveApp(
+  config: CloudflareConfig,
+  ctx: ApplyContext,
+  { env: zbcEnv, app }: AppTarget,
+): Promise<AppLive> {
+  const token = ownToken()
+  const source = wranglerConfigOf(path.resolve(ctx.projectRoot, config.workdir))
+  const worker = scriptNameOf(source, config.workerName, config.wranglerEnv)
+  if (!worker) {
+    throw stop(
+      `No wrangler config in ${config.workdir} names the Worker: name it there or set workerName on ${app}.`,
+    )
+  }
+  const api = workerApi(token, config.accountId, worker)
+  const deployments = await api.deployments()
+  if (deployments.length === 0) {
+    throw stop(`Nothing is live in ${worker}: run \`zbc apply ${zbcEnv} ${app}\` to deploy it.`)
+  }
+
+  /** The version at `index`, dated from where its unbroken run of deployments began. */
+  const describe = async (index: number, id: string): Promise<LiveVersion> => {
+    let began = index
+    while (only(deployments[began + 1]) === id) began++
+    const deployment = deployments[began]!
+    const version = await api.version(id)
+    const message =
+      deployment.annotations?.['workers/message'] ?? version.annotations?.['workers/message']
+    const by = (['zbc deploy', 'zbc apply'] as const).find((each) => message?.startsWith(each))
+    return {
+      version: id,
+      ...commitOf(version),
+      since: deployment.created_on,
+      by: by ?? null,
+    }
+  }
+
+  const current = serving(deployments[0])
+  const live = await Promise.all(current.map((each) => describe(0, each.version_id)))
+  let before: LiveVersion | null = null
+  const liveId = only(deployments[0])
+  if (liveId) {
+    const serves = (deployment: Deployment) =>
+      serving(deployment).some((each) => each.version_id === liveId)
+    const first = deployments.findLastIndex(serves)
+    const previous = serving(deployments[first + 1]).toSorted(
+      (a, b) => b.percentage - a.percentage,
+    )[0]
+    if (previous) before = await describe(first + 1, previous.version_id)
+  }
+
+  const what = (each: LiveVersion) =>
+    each.commit
+      ? `commit ${short(each.commit)}${each.dirty ? ' with uncommitted changes' : ''}`
+      : 'a version with no commit written down'
+  const when = (each: LiveVersion) =>
+    `since ${each.since}, put there by ${each.by ?? 'something other than zbc'}`
+  const summary =
+    live.length === 1
+      ? `${worker} serves ${what(live[0]!)} ${when(live[0]!)}; ` +
+        (before
+          ? `before it, ${what(before)}, ${when(before)}.`
+          : 'what was live before it is not known.')
+      : `${worker} serves ${live.length} versions at once: ${live.map((each) => `${what(each)} ${when(each)}`).join('; and ')}.`
+  return { worker, live, before, summary }
+}
+
+const cloudflareConfigSchema = z.object({
+  /** Package dir (relative to projectRoot) that holds wrangler.jsonc. */
+  workdir: z.string(),
+  /**
+   * Cloudflare account id. Not a secret (it appears in the dashboard URL), so
+   * it lives in config; only the API token is held in secrets.yaml.
+   */
+  accountId: z.string(),
+  /**
+   * Where the deploy credential comes from. Omit to read
+   * `CLOUDFLARE_API_TOKEN` from this environment's secrets.yaml (the
+   * original behavior). Set `{ from, output }` to pull it from an imported
+   * instance's outputs instead (e.g. a `cloudflare-token` instance's
+   * `tokenValue`), so a minted, per-apply-rolled deploy token flows straight
+   * to wrangler and never sits at rest. `destroy` resolves it the same way:
+   * the engine applies the imported instance on demand when a teardown asks
+   * for its output, so an environment that destroys workers (an ephemeral
+   * instance, or `zbc destroy preview`) needs no secrets.yaml fallback.
+   */
+  apiToken: z.object({ from: z.string(), output: z.string() }).optional(),
+  /** Optional local build run before deploy (e.g. `vite build` for assets). */
+  build: buildSchema.optional(),
+  /**
+   * Worker secrets. Each entry is either a plain name
+   * (a key in this environment's secrets.yaml, becoming a Worker secret
+   * binding of the same name (read at runtime as `env.<NAME>`)), a
+   * `{ name, secret }` pair exposing a secrets.yaml key under a different
+   * name, or a `{ name, from, output }` reference into an imported
+   * instance's outputs.
+   * Uploaded with the deploy itself (`wrangler deploy --secrets-file`, a
+   * file only the deploy reads, deleted when it returns, fails or is cancelled), so the version the
+   * deploy creates, and any container it rolls, already has every secret.
+   * A wrangler without that flag gets them by `wrangler secret put` after
+   * the deploy, the value piped through stdin.
+   */
+  workerSecrets: z.array(workerValueSchema).default([]),
+  /**
+   * Worker vars to set at deploy time (`wrangler deploy --var KEY:VALUE`).
+   * Same entry shape as `workerSecrets` (plain name (from secrets.yaml) or
+   * `{ name, from, output }`) but for non-secret, publicly-visible config.
+   * Unlike secrets, var values are passed on the command line, so never
+   * route sensitive values through this field.
+   */
+  workerVars: z.array(workerValueSchema).default([]),
+  /**
+   * Override which R2 bucket each named `r2_buckets` binding attaches to.
+   * Entries are `{ binding, bucketName }` literals or `{ binding, from,
+   * output }` references into an imported instance's outputs (the r2 module
+   * emits `bucketName`). Lets the package's wrangler config stay generic:
+   * the per-project bucket lives here, next to the other identifiers.
+   *
+   * Shorthand for `bindings` below, which does the same for any binding
+   * type; both go through one resolver, and a new resource type wants
+   * `bindings`, not a second key like this one.
+   */
+  r2Bindings: z.array(r2BindingSchema).default([]),
+  /**
+   * Fill in a binding's identifier in the package's wrangler config from an
+   * imported instance's outputs (or a literal), for ANY binding type:
+   * `{ type: 'd1_databases', binding: 'DB', field: 'database_id', from:
+   * 'app-db', output: 'databaseId' }`. `type` is the wrangler config key
+   * holding the binding array (dotted for nested ones, `queues.producers`),
+   * `field` the key on the matched entry to set.
+   *
+   * This is what `workerSecrets`/`workerVars` cannot do: those reach the
+   * worker's ENV, and a binding lives in the config file wrangler reads. The
+   * binding must already be DECLARED there (placeholder id and all): only
+   * the identifier comes from here, so wrangler keeps owning topology and a
+   * typo'd binding is a hard error rather than a silently-added binding.
+   */
+  bindings: z.array(bindingSchema).default([]),
+  /**
+   * Name a Worker var after the deploy itself: the deployed commit
+   * (`GITHUB_SHA` in CI, `git rev-parse HEAD` locally, `<sha>-dirty-<ms>` on
+   * a working tree with changes), passed as `--var <name>:<id>` like any
+   * other var. Unset (the default) injects nothing.
+   *
+   * It is worth a key of its own because a var is the ONLY channel a Worker
+   * has for telling a container-backed payload that a deploy happened at all.
+   * `immediateContainerRollout` below rolls the container application to the
+   * new image and does not replace a running instance; a payload that reacts
+   * to its environment (walgit fingerprints it in a Durable Object and
+   * destroys the container when it moves) has nothing to react to when a
+   * deploy changed only code. This gives it something: every deploy from a
+   * new commit changes this value, and no deploy from the same commit does.
+   *
+   * Also the only place the deployed commit is written down: Cloudflare
+   * numbers container versions itself (v50, v51) and nothing else in a deploy
+   * names the code inside one.
+   *
+   * A var, so never a secret: it is a commit id, visible in the dashboard
+   * beside every other var, which is half the point.
+   *
+   * A HARD ERROR when no id can be resolved (not CI, not a git checkout).
+   * Silently omitting it would deploy the payload with no deploy marker,
+   * which is exactly the invisible staleness the key exists to prevent. An
+   * entry of the same name in `workerVars` takes precedence: the instance
+   * pinning a value outranks the module deriving one.
+   */
+  deployIdVar: z.string().optional(),
+  /**
+   * Read the deploy id back from the Worker before the apply returns.
+   *
+   * wrangler exiting 0 says the upload was accepted. It does not say which
+   * version answers a request: the edge serves the old one for a while, a
+   * container keeps its old image, a route may point somewhere else. Seven
+   * consumers each wrote the same loop after `zbc apply` (poll a path until
+   * it names the commit just deployed, and only then tag or go on), and none
+   * of them shares a line with another.
+   *
+   * With this set, apply GETs `path` on the deployed Worker until the body
+   * contains the value of `deployIdVar`, `consecutive` times in a row, and
+   * fails when `timeoutMs` passes first, saying what the last answer was.
+   * What the path answers is the payload's job: a handler that returns its
+   * own var proves the Worker, and one that also asks its container proves
+   * the container.
+   *
+   * Needs `deployIdVar`: without an id in the artifact there is nothing to
+   * look for, and that is refused before anything is built.
+   *
+   * Why this is not a `ready` probe: the engine runs a probe only at an
+   * `imports` edge, and a deployed Worker is usually what nothing imports.
+   */
+  deployCheck: z
+    .object({
+      /** The path to GET, e.g. `/api/health`. */
+      path: z.string().startsWith('/'),
+      /**
+       * Where the Worker answers, e.g. `https://app.example.com`. Defaults to
+       * `deployUrl`. Required for a Worker whose hostname is a `custom_domain`
+       * in its own wrangler config, which leaves `deployUrl` empty.
+       */
+      origin: z.string().url().optional(),
+      /** Request headers: a literal, or `{ secret }` for a key of secrets.yaml. */
+      headers: z.record(z.union([z.string(), z.object({ secret: z.string() })])).default({}),
+      timeoutMs: z.number().int().positive().default(180_000),
+      intervalMs: z.number().int().positive().default(5_000),
+      /** Matching answers in a row before it counts: the edge serves old and new together for a while. */
+      consecutive: z.number().int().positive().default(2),
+    })
+    .optional(),
+  /**
+   * For container-backed Workers: roll the CONTAINER APPLICATION to the new
+   * image on deploy (`--containers-rollout immediate`) instead of wrangler's
+   * gradual default. Set true whenever the image matters at deploy time.
+   * No-op for asset-only Workers.
+   *
+   * WHAT IT DOES NOT DO, and the reason this paragraph exists, is replace a
+   * RUNNING instance. It rolls the application to a new version; a single
+   * always-warm, DO-bound instance is not drained by that rollout, and keeps
+   * serving the old image until it idle-sleeps, which under sustained traffic
+   * is never. Observed on walgit's 0.16.1 deploy (2026-09-14): the
+   * application moved to v51 with a new image, the rollout reported
+   * `completed`, and the instance answering git was the one started an hour
+   * earlier; the fix in that release was not live.
+   *
+   * It also has nothing to roll for a deploy that changes only vars: no new
+   * image, no new container version.
+   *
+   * So it is necessary and not sufficient. Replacing a running instance is
+   * the payload's own job, and `deployIdVar` above is what lets it know it
+   * has one to do.
+   *
+   * `default` SCHEDULING POLICY ONLY. A container application under the
+   * `durable_object` policy has no rollouts at all (its Durable Object
+   * picks an image from `ctx.container.images` each time it starts one),
+   * and wrangler (4.147) accepts the flag on such a Worker and applies it to
+   * the `default`-policy applications alone, skipping the others without a
+   * word. So it is harmless to leave set across a migration between the two
+   * (walgit carries one of each while its old application is retired), and
+   * meaningless once a Worker has only `durable_object` containers.
+   */
+  immediateContainerRollout: z.boolean().default(false),
+  /**
+   * Wrangler named environment (`--env <name>`). When set, deploy targets the
+   * matching `env.<name>` block in the package's wrangler.jsonc, so a
+   * non-production zbc environment (e.g. `preview`) can ship a DISTINCT worker
+   * (own name/domain/bindings) from the same package, without a separate
+   * wrangler config. Omit for the top-level (production) worker.
+   *
+   * On a wrangler without `deploy --secrets-file`, the secret push follows
+   * only when `workerName` is NOT set: with both,
+   * wrangler's secret commands would concatenate the two into a
+   * `<workerName>-<wranglerEnv>` script (see step 4 of `apply`), so `--name`
+   * is passed alone and the push resolves the TOP-LEVEL wrangler config. An
+   * `env.<name>` block that overrides `account_id` is therefore not honoured
+   * on the push: put per-environment accounts in the instance's `accountId`.
+   */
+  wranglerEnv: z.string().optional(),
+  /**
+   * Override the deployed worker name (`--name <workerName>`). This is what
+   * enables per-PR preview workers (e.g. `zbc-landing-pr-42`) from a single
+   * wrangler.jsonc: the preview instance sets a PR-scoped name so each PR
+   * lands on its own isolated worker + `*.workers.dev` URL. Omit to use the
+   * `name` declared in wrangler.jsonc.
+   */
+  workerName: z.string().optional(),
+  /**
+   * Hostname patterns this worker answers, e.g. `zbc.zabaca.com/*`, emitted
+   * as `--route`. The DNS record for the hostname is NOT created here: it
+   * belongs to a `cloudflare-zone` instance, and this instance should import
+   * that one so the record exists before the route is claimed.
+   *
+   * It lives in instance config rather than wrangler.jsonc, and that is the
+   * whole point. Preview PRs deploy the SAME wrangler.jsonc under a
+   * per-PR `workerName`, so a route declared in the file would be claimed by
+   * every preview deploy too, and a Cloudflare route is unique per zone, so
+   * the most recently deployed PR would take production's traffic, silently
+   * and with no error anywhere. A preview instance omits `routes` and keeps
+   * its `*.workers.dev` URL.
+   *
+   * Deliberately a route, not a wrangler "custom domain": a custom domain
+   * has wrangler create its own managed DNS record, which the zone module
+   * would then read as undeclared drift, and the two would argue on every
+   * apply.
+   *
+   * A ROUTE MAY NAME ITS ZONE: `{ pattern, zoneName: 'example.com' }`, or
+   * `{ pattern, zoneId }` with the zone's id; either value may be a
+   * `{ from, output }` reference into an imported `cloudflare-zone` instance
+   * (`zoneName`, `zoneId`). These are wrangler's zone name route and zone id
+   * route. Given a pattern alone, wrangler finds the zone from the pattern's
+   * host, and that is not always enough: one consumer, on a zone that also
+   * carries custom hostnames for other domains (Cloudflare for SaaS), had
+   * its route refused (code 10082) until the route said which zone it was
+   * in. Its one way out was declaring the route in wrangler.jsonc, which is
+   * the mistake the paragraph above is about.
+   *
+   * `--route` carries a pattern and nothing else, so when any entry names a
+   * zone the WHOLE list is written into a generated copy of the package's
+   * wrangler config (the copy `bindings` are patched into) and no `--route`
+   * is passed. That needs a wrangler.jsonc/wrangler.json, and it means what
+   * `--route` means: the list replaces any `routes`/`route` the deployed
+   * block of the file declares.
+   * When a build tool (the Vite plugin) pointed `.wrangler/deploy/config.json`
+   * at a config it built, that built config is the one patched, with the
+   * copy written beside it (or above the assets directory, when the config
+   * sits inside that), so the deploy keeps what the build produced (its
+   * entry, assets and bindings); `wranglerEnv` then has to match the
+   * environment the package was built for (a build made without
+   * `CLOUDFLARE_ENV` holds the top-level config and serves only an instance
+   * that names no `wranglerEnv`), and is not passed to wrangler with
+   * the copy. `zoneName` is the registered domain (`example.com`); a name
+   * that looks like a subdomain prints a warning, not a refusal. A list of
+   * plain patterns is passed as
+   * `--route`, as before. wrangler's own `--zone`/`--zone-id` flags are not
+   * used: they are experimental, absent from older wranglers, and cannot mix
+   * zoned and plain routes.
+   */
+  routes: z.array(routeSchema).superRefine(refineRoutes).default([]),
+  /**
+   * After the deploy, remove every custom domain attached to THIS Worker that
+   * its wrangler config no longer declares (`routes` entries with
+   * `custom_domain: true`). wrangler attaches what the config names and never
+   * detaches what it stopped naming. Off by default, because it deletes: a
+   * hostname attached in the dashboard and never written into the config is
+   * removed by the next apply. Needs a wrangler.jsonc/wrangler.json.
+   */
+  pruneCustomDomains: z.boolean().default(false),
+})
+
 export const cloudflareModule = defineModule({
   name: 'cloudflare',
-  configSchema: z.object({
-    /** Package dir (relative to projectRoot) that holds wrangler.jsonc. */
-    workdir: z.string(),
-    /**
-     * Cloudflare account id. Not a secret (it appears in the dashboard URL), so
-     * it lives in config; only the API token is held in secrets.yaml.
-     */
-    accountId: z.string(),
-    /**
-     * Where the deploy credential comes from. Omit to read
-     * `CLOUDFLARE_API_TOKEN` from this environment's secrets.yaml (the
-     * original behavior). Set `{ from, output }` to pull it from an imported
-     * instance's outputs instead (e.g. a `cloudflare-token` instance's
-     * `tokenValue`), so a minted, per-apply-rolled deploy token flows straight
-     * to wrangler and never sits at rest. `destroy` resolves it the same way:
-     * the engine applies the imported instance on demand when a teardown asks
-     * for its output, so an environment that destroys workers (an ephemeral
-     * instance, or `zbc destroy preview`) needs no secrets.yaml fallback.
-     */
-    apiToken: z.object({ from: z.string(), output: z.string() }).optional(),
-    /** Optional local build run before deploy (e.g. `vite build` for assets). */
-    build: buildSchema.optional(),
-    /**
-     * Worker secrets. Each entry is either a plain name
-     * (a key in this environment's secrets.yaml, becoming a Worker secret
-     * binding of the same name (read at runtime as `env.<NAME>`)), a
-     * `{ name, secret }` pair exposing a secrets.yaml key under a different
-     * name, or a `{ name, from, output }` reference into an imported
-     * instance's outputs.
-     * Uploaded with the deploy itself (`wrangler deploy --secrets-file`, a
-     * file only the deploy reads, deleted when it returns, fails or is cancelled), so the version the
-     * deploy creates, and any container it rolls, already has every secret.
-     * A wrangler without that flag gets them by `wrangler secret put` after
-     * the deploy, the value piped through stdin.
-     */
-    workerSecrets: z.array(workerValueSchema).default([]),
-    /**
-     * Worker vars to set at deploy time (`wrangler deploy --var KEY:VALUE`).
-     * Same entry shape as `workerSecrets` (plain name (from secrets.yaml) or
-     * `{ name, from, output }`) but for non-secret, publicly-visible config.
-     * Unlike secrets, var values are passed on the command line, so never
-     * route sensitive values through this field.
-     */
-    workerVars: z.array(workerValueSchema).default([]),
-    /**
-     * Override which R2 bucket each named `r2_buckets` binding attaches to.
-     * Entries are `{ binding, bucketName }` literals or `{ binding, from,
-     * output }` references into an imported instance's outputs (the r2 module
-     * emits `bucketName`). Lets the package's wrangler config stay generic:
-     * the per-project bucket lives here, next to the other identifiers.
-     *
-     * Shorthand for `bindings` below, which does the same for any binding
-     * type; both go through one resolver, and a new resource type wants
-     * `bindings`, not a second key like this one.
-     */
-    r2Bindings: z.array(r2BindingSchema).default([]),
-    /**
-     * Fill in a binding's identifier in the package's wrangler config from an
-     * imported instance's outputs (or a literal), for ANY binding type:
-     * `{ type: 'd1_databases', binding: 'DB', field: 'database_id', from:
-     * 'app-db', output: 'databaseId' }`. `type` is the wrangler config key
-     * holding the binding array (dotted for nested ones, `queues.producers`),
-     * `field` the key on the matched entry to set.
-     *
-     * This is what `workerSecrets`/`workerVars` cannot do: those reach the
-     * worker's ENV, and a binding lives in the config file wrangler reads. The
-     * binding must already be DECLARED there (placeholder id and all): only
-     * the identifier comes from here, so wrangler keeps owning topology and a
-     * typo'd binding is a hard error rather than a silently-added binding.
-     */
-    bindings: z.array(bindingSchema).default([]),
-    /**
-     * Name a Worker var after the deploy itself: the deployed commit
-     * (`GITHUB_SHA` in CI, `git rev-parse HEAD` locally, `<sha>-dirty-<ms>` on
-     * a working tree with changes), passed as `--var <name>:<id>` like any
-     * other var. Unset (the default) injects nothing.
-     *
-     * It is worth a key of its own because a var is the ONLY channel a Worker
-     * has for telling a container-backed payload that a deploy happened at all.
-     * `immediateContainerRollout` below rolls the container application to the
-     * new image and does not replace a running instance; a payload that reacts
-     * to its environment (walgit fingerprints it in a Durable Object and
-     * destroys the container when it moves) has nothing to react to when a
-     * deploy changed only code. This gives it something: every deploy from a
-     * new commit changes this value, and no deploy from the same commit does.
-     *
-     * Also the only place the deployed commit is written down: Cloudflare
-     * numbers container versions itself (v50, v51) and nothing else in a deploy
-     * names the code inside one.
-     *
-     * A var, so never a secret: it is a commit id, visible in the dashboard
-     * beside every other var, which is half the point.
-     *
-     * A HARD ERROR when no id can be resolved (not CI, not a git checkout).
-     * Silently omitting it would deploy the payload with no deploy marker,
-     * which is exactly the invisible staleness the key exists to prevent. An
-     * entry of the same name in `workerVars` takes precedence: the instance
-     * pinning a value outranks the module deriving one.
-     */
-    deployIdVar: z.string().optional(),
-    /**
-     * Read the deploy id back from the Worker before the apply returns.
-     *
-     * wrangler exiting 0 says the upload was accepted. It does not say which
-     * version answers a request: the edge serves the old one for a while, a
-     * container keeps its old image, a route may point somewhere else. Seven
-     * consumers each wrote the same loop after `zbc apply` (poll a path until
-     * it names the commit just deployed, and only then tag or go on), and none
-     * of them shares a line with another.
-     *
-     * With this set, apply GETs `path` on the deployed Worker until the body
-     * contains the value of `deployIdVar`, `consecutive` times in a row, and
-     * fails when `timeoutMs` passes first, saying what the last answer was.
-     * What the path answers is the payload's job: a handler that returns its
-     * own var proves the Worker, and one that also asks its container proves
-     * the container.
-     *
-     * Needs `deployIdVar`: without an id in the artifact there is nothing to
-     * look for, and that is refused before anything is built.
-     *
-     * Why this is not a `ready` probe: the engine runs a probe only at an
-     * `imports` edge, and a deployed Worker is usually what nothing imports.
-     */
-    deployCheck: z
-      .object({
-        /** The path to GET, e.g. `/api/health`. */
-        path: z.string().startsWith('/'),
-        /**
-         * Where the Worker answers, e.g. `https://app.example.com`. Defaults to
-         * `deployUrl`. Required for a Worker whose hostname is a `custom_domain`
-         * in its own wrangler config, which leaves `deployUrl` empty.
-         */
-        origin: z.string().url().optional(),
-        /** Request headers: a literal, or `{ secret }` for a key of secrets.yaml. */
-        headers: z.record(z.union([z.string(), z.object({ secret: z.string() })])).default({}),
-        timeoutMs: z.number().int().positive().default(180_000),
-        intervalMs: z.number().int().positive().default(5_000),
-        /** Matching answers in a row before it counts: the edge serves old and new together for a while. */
-        consecutive: z.number().int().positive().default(2),
-      })
-      .optional(),
-    /**
-     * For container-backed Workers: roll the CONTAINER APPLICATION to the new
-     * image on deploy (`--containers-rollout immediate`) instead of wrangler's
-     * gradual default. Set true whenever the image matters at deploy time.
-     * No-op for asset-only Workers.
-     *
-     * WHAT IT DOES NOT DO, and the reason this paragraph exists, is replace a
-     * RUNNING instance. It rolls the application to a new version; a single
-     * always-warm, DO-bound instance is not drained by that rollout, and keeps
-     * serving the old image until it idle-sleeps, which under sustained traffic
-     * is never. Observed on walgit's 0.16.1 deploy (2026-09-14): the
-     * application moved to v51 with a new image, the rollout reported
-     * `completed`, and the instance answering git was the one started an hour
-     * earlier; the fix in that release was not live.
-     *
-     * It also has nothing to roll for a deploy that changes only vars: no new
-     * image, no new container version.
-     *
-     * So it is necessary and not sufficient. Replacing a running instance is
-     * the payload's own job, and `deployIdVar` above is what lets it know it
-     * has one to do.
-     *
-     * `default` SCHEDULING POLICY ONLY. A container application under the
-     * `durable_object` policy has no rollouts at all (its Durable Object
-     * picks an image from `ctx.container.images` each time it starts one),
-     * and wrangler (4.147) accepts the flag on such a Worker and applies it to
-     * the `default`-policy applications alone, skipping the others without a
-     * word. So it is harmless to leave set across a migration between the two
-     * (walgit carries one of each while its old application is retired), and
-     * meaningless once a Worker has only `durable_object` containers.
-     */
-    immediateContainerRollout: z.boolean().default(false),
-    /**
-     * Wrangler named environment (`--env <name>`). When set, deploy targets the
-     * matching `env.<name>` block in the package's wrangler.jsonc, so a
-     * non-production zbc environment (e.g. `preview`) can ship a DISTINCT worker
-     * (own name/domain/bindings) from the same package, without a separate
-     * wrangler config. Omit for the top-level (production) worker.
-     *
-     * On a wrangler without `deploy --secrets-file`, the secret push follows
-     * only when `workerName` is NOT set: with both,
-     * wrangler's secret commands would concatenate the two into a
-     * `<workerName>-<wranglerEnv>` script (see step 4 of `apply`), so `--name`
-     * is passed alone and the push resolves the TOP-LEVEL wrangler config. An
-     * `env.<name>` block that overrides `account_id` is therefore not honoured
-     * on the push: put per-environment accounts in the instance's `accountId`.
-     */
-    wranglerEnv: z.string().optional(),
-    /**
-     * Override the deployed worker name (`--name <workerName>`). This is what
-     * enables per-PR preview workers (e.g. `zbc-landing-pr-42`) from a single
-     * wrangler.jsonc: the preview instance sets a PR-scoped name so each PR
-     * lands on its own isolated worker + `*.workers.dev` URL. Omit to use the
-     * `name` declared in wrangler.jsonc.
-     */
-    workerName: z.string().optional(),
-    /**
-     * Hostname patterns this worker answers, e.g. `zbc.zabaca.com/*`, emitted
-     * as `--route`. The DNS record for the hostname is NOT created here: it
-     * belongs to a `cloudflare-zone` instance, and this instance should import
-     * that one so the record exists before the route is claimed.
-     *
-     * It lives in instance config rather than wrangler.jsonc, and that is the
-     * whole point. Preview PRs deploy the SAME wrangler.jsonc under a
-     * per-PR `workerName`, so a route declared in the file would be claimed by
-     * every preview deploy too, and a Cloudflare route is unique per zone, so
-     * the most recently deployed PR would take production's traffic, silently
-     * and with no error anywhere. A preview instance omits `routes` and keeps
-     * its `*.workers.dev` URL.
-     *
-     * Deliberately a route, not a wrangler "custom domain": a custom domain
-     * has wrangler create its own managed DNS record, which the zone module
-     * would then read as undeclared drift, and the two would argue on every
-     * apply.
-     *
-     * A ROUTE MAY NAME ITS ZONE: `{ pattern, zoneName: 'example.com' }`, or
-     * `{ pattern, zoneId }` with the zone's id; either value may be a
-     * `{ from, output }` reference into an imported `cloudflare-zone` instance
-     * (`zoneName`, `zoneId`). These are wrangler's zone name route and zone id
-     * route. Given a pattern alone, wrangler finds the zone from the pattern's
-     * host, and that is not always enough: one consumer, on a zone that also
-     * carries custom hostnames for other domains (Cloudflare for SaaS), had
-     * its route refused (code 10082) until the route said which zone it was
-     * in. Its one way out was declaring the route in wrangler.jsonc, which is
-     * the mistake the paragraph above is about.
-     *
-     * `--route` carries a pattern and nothing else, so when any entry names a
-     * zone the WHOLE list is written into a generated copy of the package's
-     * wrangler config (the copy `bindings` are patched into) and no `--route`
-     * is passed. That needs a wrangler.jsonc/wrangler.json, and it means what
-     * `--route` means: the list replaces any `routes`/`route` the deployed
-     * block of the file declares.
-     * When a build tool (the Vite plugin) pointed `.wrangler/deploy/config.json`
-     * at a config it built, that built config is the one patched, with the
-     * copy written beside it (or above the assets directory, when the config
-     * sits inside that), so the deploy keeps what the build produced (its
-     * entry, assets and bindings); `wranglerEnv` then has to match the
-     * environment the package was built for (a build made without
-     * `CLOUDFLARE_ENV` holds the top-level config and serves only an instance
-     * that names no `wranglerEnv`), and is not passed to wrangler with
-     * the copy. `zoneName` is the registered domain (`example.com`); a name
-     * that looks like a subdomain prints a warning, not a refusal. A list of
-     * plain patterns is passed as
-     * `--route`, as before. wrangler's own `--zone`/`--zone-id` flags are not
-     * used: they are experimental, absent from older wranglers, and cannot mix
-     * zoned and plain routes.
-     */
-    routes: z.array(routeSchema).superRefine(refineRoutes).default([]),
-    /**
-     * After the deploy, remove every custom domain attached to THIS Worker that
-     * its wrangler config no longer declares (`routes` entries with
-     * `custom_domain: true`). wrangler attaches what the config names and never
-     * detaches what it stopped naming. Off by default, because it deletes: a
-     * hostname attached in the dashboard and never written into the config is
-     * removed by the next apply. Needs a wrangler.jsonc/wrangler.json.
-     */
-    pruneCustomDomains: z.boolean().default(false),
-  }),
+  configSchema: cloudflareConfigSchema,
   outputs: z.object({
     deployUrl: z.string(),
     /** The value of `deployIdVar` this apply shipped; absent when that key is unset. */
@@ -1483,6 +2101,8 @@ export const cloudflareModule = defineModule({
     }
 
     const workdir = path.resolve(ctx.projectRoot, config.workdir)
+    // Read first: the config generated below would make a clean checkout dirty.
+    const commit = gitCommit(ctx.projectRoot)
 
     // 1. Optional local build (assets). Inherit stdio so build output streams.
     if (config.build) {
@@ -1540,43 +2160,17 @@ export const cloudflareModule = defineModule({
     //     and pointed `.wrangler/deploy/config.json` at, that built config:
     //     --config bypasses the pointer, so patching the source copy would ship
     //     the source's entry, assets and bindings in place of what was built.
-    let generatedConfig: string | undefined
-    //     With the built config, wrangler is not handed `--env`: the
-    //     environment was chosen when the package was built, and the config
-    //     has none of its own to select.
-    let builtConfig = false
     //     The declared custom domains are read from the same parse, before the
     //     bindings are patched in and before anything deploys, so a config that
     //     cannot be read stops the apply while nothing has changed.
-    let declaredDomains: string[] | undefined
-    const built = builtConfigOf(workdir, config.wranglerEnv)
-    if (resolvedBindings.length > 0 || routesInConfig || config.pruneCustomDomains) {
-      const configPath = built ?? patchableConfigOf(workdir)
-      if (!configPath) throw new Error(needsPatchableConfig(config.workdir))
-      builtConfig = built !== undefined
-      const parsed = readWranglerJson(configPath)
-      const blockEnv = builtConfig ? undefined : config.wranglerEnv
-      if (config.pruneCustomDomains) {
-        declaredDomains = declaredCustomDomains(parsed, blockEnv)
-      }
-      if (resolvedBindings.length > 0 || routesInConfig) {
-        patchBindings(parsed, resolvedBindings, blockEnv)
-        if (routesInConfig) patchRoutes(parsed, resolvedRoutes, blockEnv)
-        generatedConfig = generatedConfigPath(configPath, parsed)
-        fs.writeFileSync(generatedConfig, JSON.stringify(parsed, null, 2))
-      }
-    }
+    const prepared = prepareConfig(config, workdir, resolvedBindings, resolvedRoutes)
+    const { generatedConfig, declaredDomains } = prepared
 
     // 3. Deploy. Creates/updates the Worker script (+ assets, DO, container).
     //    --env selects the named wrangler environment (e.g. preview) so it ships
     //    a distinct worker from the same package; --name overrides the worker
     //    name (per-PR preview workers); both omitted = the package's default.
-    const deployArgs = ['deploy']
-    if (generatedConfig) deployArgs.push('--config', generatedConfig)
-    if (config.wranglerEnv && !(builtConfig && generatedConfig)) {
-      deployArgs.push('--env', config.wranglerEnv)
-    }
-    if (config.workerName) deployArgs.push('--name', config.workerName)
+    const deployArgs = ['deploy', ...targetArgs(config, prepared)]
     if (config.immediateContainerRollout) deployArgs.push('--containers-rollout', 'immediate')
     if (!routesInConfig) {
       for (const route of resolvedRoutes.map(routePattern)) deployArgs.push('--route', route)
@@ -1587,8 +2181,16 @@ export const cloudflareModule = defineModule({
     //    had already rolled never saw, so a secret new in this apply reached
     //    them only on the next one.
     let secretsWithDeploy: boolean
+    //    The commit is written down with the version, for `zbc live` and so
+    //    that `zbc deploy` knows what is there, where this wrangler can.
     try {
-      secretsWithDeploy = resolvedSecrets.length > 0 && deployTakesSecretsFile(workdir, env)
+      let help: string | undefined
+      const helpText = () => (help ??= deployHelp(workdir, env))
+      secretsWithDeploy = resolvedSecrets.length > 0 && helpText().includes('--secrets-file')
+      if (commit && /--tag\b/.test(helpText()) && /--message\b/.test(helpText())) {
+        const tag = commit.dirty ? `${commit.head}-dirty` : commit.head
+        deployArgs.push('--tag', tag, '--message', 'zbc apply')
+      }
     } catch (e) {
       if (generatedConfig) fs.rmSync(generatedConfig, { force: true })
       throw e
@@ -1750,6 +2352,7 @@ export const cloudflareModule = defineModule({
 
     return { deployUrl, workerName, ...(deployId !== undefined ? { deployId } : {}) }
   },
+  app: { deploy: deployApp, live: liveApp },
   async plan(config, ctx) {
     const token = planTokenOf(config.apiToken, ctx)
     const steps: PlanStep[] = token.standIn
