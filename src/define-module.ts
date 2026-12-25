@@ -27,7 +27,7 @@ interface DefineModuleOptions<TConfig extends z.ZodType, TOutputs extends z.ZodT
   ready?: ReadinessDeclaration<z.infer<TConfig>, z.infer<TOutputs>>
   /** Operator-invoked verbs, by name; see `ActionDeclaration`. */
   actions?: Record<string, ActionDeclaration<z.infer<TConfig>>>
-  /** New code for what is there already, for `zbc deploy` and `zbc live`. */
+  /** New code for what is there already, for `zbc deploy`, `zbc live` and `zbc back`. */
   app?: AppDeclaration<z.infer<TConfig>>
   /** Which outputs are credentials, and on what cadence; see `SecretOutputs`. */
   secretOutputs?: SecretOutputs<z.infer<TOutputs>>
@@ -125,9 +125,11 @@ export function defineModule<TConfig extends z.ZodType, TOutputs extends z.ZodTy
     ...(opts.app
       ? {
           app: {
-            deploy: (config, ctx, target) =>
-              opts.app!.deploy(config, ensureApplyContext(ctx), target),
+            deploy: (config, ctx, target, options) =>
+              opts.app!.deploy(config, ensureApplyContext(ctx), target, options),
             live: (config, ctx, target) => opts.app!.live(config, ensureApplyContext(ctx), target),
+            back: (config, ctx, target, options) =>
+              opts.app!.back(config, ensureApplyContext(ctx), target, options),
           },
         }
       : {}),

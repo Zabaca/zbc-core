@@ -3,11 +3,11 @@ import { execSync } from 'node:child_process'
 import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
-import { deployInstance, liveInstance } from '../../../../src/engine/app'
+import { backInstance, deployInstance, liveInstance } from '../../../../src/engine/app'
 import { cloudflareModule } from './index'
 
 /**
- * `zbc deploy` and `zbc live` on the cloudflare module, through the engine: a
+ * `zbc deploy`, `zbc live` and `zbc back` on the cloudflare module, through the engine: a
  * stand-in `wrangler` that records what it was handed, and a stand-in for the
  * Cloudflare API that holds the deployments and versions of one Worker.
  */
@@ -66,6 +66,8 @@ let cloud: {
   requests: string[]
   posted: unknown[]
   switchFails?: boolean
+  /** Cloudflare's error code for a refused switch. */
+  switchRefused?: number
   /** Runs before each read of the deployments, with how many came before. */
   onDeployments?: (count: number) => void
 }
@@ -97,6 +99,10 @@ beforeEach(() => {
     }
     if (url.endsWith('/deployments') && method === 'POST') {
       if (cloud.switchFails) return answer(null, 500)
+      if (cloud.switchRefused) {
+        const errors = [{ code: cloud.switchRefused, message: 'a secret changed' }]
+        return new Response(JSON.stringify({ success: false, errors }), { status: 400 })
+      }
       const body = JSON.parse(String(init!.body))
       cloud.posted.push(body)
       cloud.deployments.unshift({
@@ -185,7 +191,8 @@ function project(config: Record<string, unknown> = {}) {
     head,
     calls: () =>
       fs.existsSync(log) ? fs.readFileSync(log, 'utf8').split('\n').filter(Boolean) : [],
-    deploy: () => deployInstance(root, envDir, target),
+    deploy: (options?: { built?: boolean }) => deployInstance(root, envDir, target, options),
+    back: (from?: string) => backInstance(root, envDir, target, { from }),
     live: () => liveInstance(root, envDir, target),
   }
 }
@@ -443,6 +450,122 @@ describe('zbc live', () => {
     expect(got.live[0]).toMatchObject({ version: 'a', since: '2026-01-04T00:00:00Z', by: null })
     expect(got.before).toMatchObject({ version: 'x', by: 'zbc apply' })
     expect(cloud.requests.every((r) => r.startsWith('GET '))).toBe(true)
+  })
+})
+
+describe('zbc back', () => {
+  /** `b` is live and `a` was before it; the two are tied to the same things. */
+  const two = (over: Record<string, unknown> = {}) => {
+    cloud.versions = {
+      a: version(COMMIT('a'), over),
+      b: version(COMMIT('b')),
+    }
+    cloud.deployments = [
+      deployment('b', '2026-01-02T00:00:00Z', 'zbc deploy b'),
+      deployment('a', '2026-01-01T00:00:00Z', 'zbc apply'),
+    ]
+  }
+  const liveNow = () => cloud.deployments[0]!.versions[0]!.version_id
+
+  test('switches to the one before with one POST and no build or upload', async () => {
+    const p = project({ build: { command: 'env > build.env' } })
+    two()
+
+    expect(await p.back()).toBe(
+      'my-worker is back on commit aaaaaaaaaaaa, in place of commit bbbbbbbbbbbb.',
+    )
+
+    expect(cloud.posted).toEqual([
+      {
+        strategy: 'percentage',
+        versions: [{ version_id: 'a', percentage: 100 }],
+        annotations: { 'workers/message': 'zbc back aaaaaaaaaaaa' },
+      },
+    ])
+    expect(cloud.requests.filter((r) => !r.startsWith('GET '))).toHaveLength(1)
+    expect(p.calls()).toEqual([])
+    expect(fs.existsSync(path.join(p.root, 'build.env'))).toBe(false)
+    expect((await p.live()).live[0]).toMatchObject({ version: 'a', by: 'zbc back' })
+  })
+
+  test('pressed twice does not bring back the one that was left', async () => {
+    const p = project()
+    two()
+    await p.back()
+    expect(await failure(p.back())).toContain('no version of my-worker from before')
+    expect(liveNow()).toBe('a')
+
+    // Also when the first time of the live one has fallen off the list.
+    cloud.deployments = cloud.deployments.slice(0, 2)
+    expect(await failure(p.back())).toContain('no version of my-worker from before')
+    expect(cloud.posted).toHaveLength(1)
+  })
+
+  test('--from goes back only while that commit is what is live', async () => {
+    const p = project()
+    two()
+
+    expect(await p.back(COMMIT('c'))).toBe(
+      'Nothing was switched: commit cccccccccccc is not what is live in my-worker, commit bbbbbbbbbbbb is.',
+    )
+    expect(cloud.posted).toEqual([])
+
+    await p.back(COMMIT('b'))
+    expect(liveNow()).toBe('a')
+  })
+
+  test('another tie, a refusal by Cloudflare and nothing earlier each change nothing', async () => {
+    const p = project()
+    two({ bindings: version('x').resources.bindings.filter((b) => b.name !== 'DB') })
+    const tied = await failure(p.back())
+    expect(tied).toContain('binding DB is missing')
+    expect(tied).not.toContain('database-1')
+
+    two()
+    cloud.switchRefused = 10220
+    expect(await failure(p.back())).toContain('a secret of my-worker changed since')
+
+    cloud.deployments = [deployment('b', '2026-01-02T00:00:00Z')]
+    expect(await failure(p.back())).toContain('from before the live one is listed')
+    cloud.deployments = []
+    expect(await failure(p.back())).toContain('nothing to go back from')
+
+    expect(cloud.posted).toEqual([])
+  })
+})
+
+describe('zbc deploy --built', () => {
+  const assets = (root: string) => {
+    const file = path.join(root, 'wrangler.jsonc')
+    const config = JSON.parse(fs.readFileSync(file, 'utf8'))
+    config.assets = { directory: './out' }
+    fs.writeFileSync(file, JSON.stringify(config))
+    fs.appendFileSync(path.join(root, '.gitignore'), 'out\n')
+    execSync('git -c user.name=t -c user.email=t@example.com commit -qam assets', { cwd: root })
+    return execSync('git rev-parse HEAD', { cwd: root }).toString().trim()
+  }
+
+  test('runs no build, and uploads what is there', async () => {
+    const p = project({ build: { command: 'env > build.env' } })
+    const head = assets(p.root)
+    fs.mkdirSync(path.join(p.root, 'out'))
+    fs.writeFileSync(path.join(p.root, 'out', 'index.html'), 'built')
+    next(head)
+
+    expect(await p.deploy({ built: true })).toContain('is now live')
+
+    expect(fs.existsSync(path.join(p.root, 'build.env'))).toBe(false)
+    expect(p.calls()).toHaveLength(1)
+  })
+
+  test('stops before the upload where nothing is built', async () => {
+    const p = project()
+    assets(p.root)
+    expect(await failure(p.deploy({ built: true }))).toContain('missing or empty')
+    fs.mkdirSync(path.join(p.root, 'out', 'empty'), { recursive: true })
+    expect(await failure(p.deploy({ built: true }))).toContain('missing or empty')
+    expect(p.calls()).toEqual([])
+    expect(cloud.posted).toEqual([])
   })
 })
 

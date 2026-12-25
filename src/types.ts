@@ -97,6 +97,18 @@ export interface AppTarget {
   app: string
 }
 
+/** What `zbc deploy` may be asked beside the app. */
+export interface AppDeployOptions {
+  /** An earlier step built it: run no build. */
+  built?: boolean
+}
+
+/** What `zbc back` may be asked beside the app. */
+export interface AppBackOptions {
+  /** Go back only while this commit is what is live. */
+  from?: string
+}
+
 /** One version of an app's code, as `zbc live` reports it. */
 export interface LiveVersion {
   /** The provider's own id of it. */
@@ -108,7 +120,7 @@ export interface LiveVersion {
   /** When it went live. */
   since: string
   /** The command that put it there, or null when that was not zbc. */
-  by: 'zbc deploy' | 'zbc apply' | null
+  by: 'zbc deploy' | 'zbc apply' | 'zbc back' | null
 }
 
 export interface AppLive {
@@ -125,21 +137,44 @@ export interface AppLive {
  * New code for an app that is there already
  * ([ADR-0033](../../../../../docs/adr/0033-new-code-goes-live-by-a-verb-that-can-change-nothing-else.md)).
  *
- * `deploy` puts the checkout's commit live and changes nothing else; `live`
- * only reads. The context's `secret` and `output` throw, because neither verb
- * opens a secrets file or applies an import. What goes wrong is thrown as an
+ * `deploy` puts the checkout's commit live and changes nothing else; `back`
+ * switches to the version that was live before; `live` only reads. The
+ * context's `secret` and `output` throw, because no verb of these opens a
+ * secrets file or applies an import. What goes wrong is thrown as an
  * `Error` whose message is one sentence (`detail`, a string on it, holds the
- * rest), and what `deploy` returns is one sentence too.
+ * rest), and what `deploy` and `back` return is one sentence too.
  */
 export interface AppDeclaration<TConfig> {
-  deploy: (config: TConfig, ctx: ApplyContext, target: AppTarget) => Promise<string>
+  deploy: (
+    config: TConfig,
+    ctx: ApplyContext,
+    target: AppTarget,
+    options?: AppDeployOptions,
+  ) => Promise<string>
   live: (config: TConfig, ctx: ApplyContext, target: AppTarget) => Promise<AppLive>
+  back: (
+    config: TConfig,
+    ctx: ApplyContext,
+    target: AppTarget,
+    options?: AppBackOptions,
+  ) => Promise<string>
 }
 
 /** A published `app`, bound the way `apply` is. */
 export interface BoundApp<TConfig> {
-  deploy: (config: TConfig, ctx: ApplyContextInput, target: AppTarget) => Promise<string>
+  deploy: (
+    config: TConfig,
+    ctx: ApplyContextInput,
+    target: AppTarget,
+    options?: AppDeployOptions,
+  ) => Promise<string>
   live: (config: TConfig, ctx: ApplyContextInput, target: AppTarget) => Promise<AppLive>
+  back: (
+    config: TConfig,
+    ctx: ApplyContextInput,
+    target: AppTarget,
+    options?: AppBackOptions,
+  ) => Promise<string>
 }
 
 /**

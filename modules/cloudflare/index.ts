@@ -4,7 +4,15 @@ import * as os from 'node:os'
 import { execSync, spawn, spawnSync } from 'node:child_process'
 import { z } from 'zod'
 import { defineModule } from '../../src/define-module'
-import type { AppLive, AppTarget, ApplyContext, LiveVersion, PlanStep } from '../../src/types'
+import type {
+  AppBackOptions,
+  AppDeployOptions,
+  AppLive,
+  AppTarget,
+  ApplyContext,
+  LiveVersion,
+  PlanStep,
+} from '../../src/types'
 
 /**
  * cloudflare: deploys a Cloudflare Worker (optionally with static assets, a
@@ -1249,9 +1257,9 @@ function targetArgs(
   return args
 }
 
-// ── New code for a Worker that is there (`zbc deploy`, `zbc live`) ────────
+// ── New code for a Worker that is there (`zbc deploy`, `live`, `back`) ─────
 
-/** Why `deploy` or `live` stopped: one sentence, and the rest apart. */
+/** Why `deploy`, `live` or `back` stopped: one sentence, and the rest apart. */
 function stop(sentence: string, cause?: unknown): Error {
   const detail = cause instanceof Error ? cause.message : undefined
   return Object.assign(new Error(sentence), detail ? { detail } : {})
@@ -1259,7 +1267,7 @@ function stop(sentence: string, cause?: unknown): Error {
 
 const short = (commit: string): string => commit.slice(0, 12)
 
-/** The one key `deploy` and `live` use; an instance's `apiToken` is passed over. */
+/** The one key `deploy`, `live` and `back` use; an instance's `apiToken` is passed over. */
 function ownToken(): string {
   const token = process.env.CLOUDFLARE_API_TOKEN?.trim()
   if (!token) {
@@ -1286,7 +1294,7 @@ interface Version {
   }
 }
 
-/** The reads of one Worker, and the one write `deploy` makes. */
+/** The reads of one Worker, and the one write `deploy` and `back` make. */
 function workerApi(apiToken: string, accountId: string, script: string) {
   const root = `/accounts/${accountId}/workers/scripts/${encodeURIComponent(script)}`
   return {
@@ -1354,6 +1362,142 @@ const only = (deployment: Deployment | undefined): string | undefined => {
 const commitOf = (version: Version): { commit: string | null; dirty: boolean } => {
   const match = version.annotations?.['workers/tag']?.match(/^([0-9a-f]{40,64})(-dirty)?$/)
   return { commit: match?.[1] ?? null, dirty: match?.[2] !== undefined }
+}
+
+/** A version's commit, in words. */
+const inWords = ({ commit, dirty }: { commit: string | null; dirty: boolean }): string =>
+  commit
+    ? `commit ${short(commit)}${dirty ? ' with uncommitted changes' : ''}`
+    : 'a version with no commit written down'
+
+/**
+ * The version that was live before `liveId` first went live, and where its
+ * deployment stands in the list; undefined when the list does not say.
+ */
+function beforeLive(
+  deployments: Deployment[],
+  liveId: string,
+): { index: number; id: string } | undefined {
+  const first = deployments.findLastIndex((deployment) =>
+    serving(deployment).some((each) => each.version_id === liveId),
+  )
+  // `zbc back` only returns to a version that was live: when the oldest listed
+  // deployment of it is one, its first time is off the list, and what stands
+  // behind that entry is the version that was left.
+  if (deployments[first]?.annotations?.['workers/message']?.startsWith('zbc back')) return undefined
+  const previous = serving(deployments[first + 1]).toSorted(
+    (a, b) => b.percentage - a.percentage,
+  )[0]
+  return previous && { index: first + 1, id: previous.version_id }
+}
+
+/** An upload or a switch of a version neither builds nor rolls containers. */
+function refuseContainers(
+  read: Record<string, any> | undefined,
+  app: string,
+  applyIt: string,
+): void {
+  if (read?.containers?.length) {
+    throw stop(
+      `${app} has containers, which an upload of a version neither builds nor rolls: run \`${applyIt}\` instead.`,
+    )
+  }
+}
+
+/** The Worker the instance is about, or a stop. */
+function workerNameOf(
+  config: CloudflareConfig,
+  source: Record<string, any> | undefined,
+  app: string,
+): string {
+  const name = scriptNameOf(source, config.workerName, config.wranglerEnv)
+  if (!name) {
+    throw stop(
+      `No wrangler config in ${config.workdir} names the Worker: name it there or set workerName on ${app}.`,
+    )
+  }
+  return name
+}
+
+/**
+ * For `--built`: what wrangler would upload is there, and uploading it runs no
+ * build of the config's own.
+ */
+function refuseUnbuilt(config: CloudflareConfig, workdir: string): void {
+  const built = builtConfigOf(workdir, config.wranglerEnv)
+  const read = built ? readWranglerJson(built) : wranglerConfigOf(workdir)
+  const block: Record<string, any> | undefined = built
+    ? read
+    : envBlockOf(read as Record<string, any> | undefined, config.wranglerEnv)
+  const setting = (key: string): any => block?.[key] ?? (read as Record<string, any>)?.[key]
+  if (setting('build')?.command) {
+    throw stop(
+      'The wrangler config has a `build.command` of its own, which an upload would run: nothing was uploaded, so deploy without --built.',
+    )
+  }
+  const directory: unknown = setting('assets')?.directory
+  if (typeof directory !== 'string') return
+  const folder = path.resolve(built ? path.dirname(built) : workdir, directory)
+  const holdsAFile =
+    fs.existsSync(folder) &&
+    fs
+      .readdirSync(folder, { recursive: true, withFileTypes: true })
+      .some((entry) => !entry.isDirectory())
+  if (!holdsAFile) {
+    throw stop(
+      `Nothing is built: the assets folder ${directory} that the wrangler config names is missing or empty, so nothing was uploaded.`,
+    )
+  }
+}
+
+/**
+ * The one switch of `deploy` and `back`: from `liveId` to `versionId`, only
+ * while `liveId` is still what is live, and read back. A version is never forced.
+ */
+async function switchLive(
+  api: ReturnType<typeof workerApi>,
+  { env: zbcEnv, app }: AppTarget,
+  {
+    worker,
+    liveId,
+    versionId,
+    verb,
+    to,
+  }: { worker: string; liveId: string; versionId: string; verb: 'deploy' | 'back'; to: string },
+): Promise<void> {
+  if (only((await api.deployments())[0]) !== liveId) {
+    throw stop(
+      `What is live in ${worker} changed while this ran, so nothing was switched: run zbc ${verb} again.`,
+    )
+  }
+  const nowLive = async (): Promise<string> => {
+    const versions = serving((await api.deployments())[0])
+    const described = await Promise.all(
+      versions.map(async ({ version_id }) => inWords(commitOf(await api.version(version_id)))),
+    )
+    return described.join(' and ') || 'nothing'
+  }
+  try {
+    await api.switchTo(versionId, `zbc ${verb} ${to}`)
+  } catch (err) {
+    // Cloudflare's code for a secret that changed since that version.
+    if (verb === 'back' && /\b10220\b/.test((err as Error).message)) {
+      throw stop(
+        `Cloudflare refuses to go back to commit ${to}, because a secret of ${worker} changed since: nothing was switched.`,
+        err,
+      )
+    }
+    const now = await nowLive().catch(() => undefined)
+    throw stop(
+      `The switch to commit ${to} failed, ${now ? `and ${now} is live in ${worker} now` : `and what is live in ${worker} could not be read`}.`,
+      err,
+    )
+  }
+  if (only((await api.deployments().catch(() => []))[0]) !== versionId) {
+    throw stop(
+      `Cloudflare took the switch to commit ${to} but does not show it as live in ${worker}: run \`zbc live ${zbcEnv} ${app}\`.`,
+    )
+  }
 }
 
 /** The named environment's block, or the whole config without one. */
@@ -1464,21 +1608,16 @@ type CloudflareConfig = z.infer<typeof cloudflareConfigSchema>
 async function deployApp(
   config: CloudflareConfig,
   ctx: ApplyContext,
-  { env: zbcEnv, app }: AppTarget,
+  target: AppTarget,
+  options: AppDeployOptions = {},
 ): Promise<string> {
+  const { env: zbcEnv, app } = target
   const applyIt = `zbc apply ${zbcEnv} ${app}`
   const workdir = path.resolve(ctx.projectRoot, config.workdir)
   const source = wranglerConfigOf(workdir)
-  const refuseContainers = (read: Record<string, any> | undefined) => {
-    if (read?.containers?.length) {
-      throw stop(
-        `${app} has containers, which an upload of a version neither builds nor rolls: run \`${applyIt}\` instead.`,
-      )
-    }
-  }
 
   // 1. Every refusal that needs nothing built.
-  refuseContainers(envBlockOf(source, config.wranglerEnv))
+  refuseContainers(envBlockOf(source, config.wranglerEnv), app, applyIt)
   const commit = gitCommit(ctx.projectRoot, false)
   if (!commit) {
     throw stop('This folder is not a git checkout with a commit: run zbc deploy from one.')
@@ -1506,12 +1645,7 @@ async function deployApp(
         : ctx.secret(value.secret, { field: `deployCheck.headers.${name}` }),
     ]),
   )
-  const name = scriptNameOf(source, config.workerName, config.wranglerEnv)
-  if (!name) {
-    throw stop(
-      `No wrangler config in ${config.workdir} names the Worker: name it there or set workerName on ${app}.`,
-    )
-  }
+  const name = workerNameOf(config, source, app)
   const api = workerApi(token, config.accountId, name)
 
   // 2 and 3. What is live, against the checkout's commit.
@@ -1533,9 +1667,12 @@ async function deployApp(
   }
   const origin = config.deployCheck && (await originOf(config, source, token, name, applyIt))
 
-  // 4. The build, without the keys: a migration inside it fails here.
+  // 4. The build, without the keys: a migration inside it fails here. With
+  //    `--built` an earlier step ran it, and what it left has to be there.
   const account = { CLOUDFLARE_ACCOUNT_ID: config.accountId }
-  if (config.build) {
+  if (options.built) {
+    refuseUnbuilt(config, workdir)
+  } else if (config.build) {
     const buildCwd = path.resolve(ctx.projectRoot, config.build.cwd ?? config.workdir)
     const buildEnv = Object.fromEntries(
       Object.entries({ ...process.env, ...account }).filter(
@@ -1572,7 +1709,7 @@ async function deployApp(
     prepared = prepareConfig({ ...config, pruneCustomDomains: false }, workdir, bindings, [])
     declared = prepared.built ? readWranglerJson(prepared.built) : source
     if (prepared.built) {
-      refuseContainers(declared)
+      refuseContainers(declared, app, applyIt)
       if (!config.workerName && declared?.name !== name) {
         throw stop(
           `The build names another Worker than ${name}: ${unchanged}; run \`${applyIt}\` instead.`,
@@ -1646,36 +1783,13 @@ async function deployApp(
   }
 
   // 7. The switch.
-  if (only((await api.deployments())[0]) !== liveId) {
-    throw stop(
-      `What is live in ${name} changed while this ran, so nothing was switched: run zbc deploy again.`,
-    )
-  }
-  const nowLive = async (): Promise<string> => {
-    const versions = serving((await api.deployments())[0])
-    const described = await Promise.all(
-      versions.map(async ({ version_id }) => {
-        const { commit: told } = commitOf(await api.version(version_id))
-        return told ? `commit ${short(told)}` : 'a version with no commit written down'
-      }),
-    )
-    return described.join(' and ') || 'nothing'
-  }
-  try {
-    await api.switchTo(versionId, `zbc deploy ${short(head)}`)
-  } catch (err) {
-    const now = await nowLive().catch(() => undefined)
-    throw stop(
-      `The switch to commit ${short(head)} failed, ${now ? `and ${now} is live in ${name} now` : `and what is live in ${name} could not be read`}.`,
-      err,
-    )
-  }
-  const readBack = only((await api.deployments().catch(() => []))[0])
-  if (readBack !== versionId) {
-    throw stop(
-      `Cloudflare took the switch to commit ${short(head)} but does not show it as live in ${name}: run \`zbc live ${zbcEnv} ${app}\`.`,
-    )
-  }
+  await switchLive(api, target, {
+    worker: name,
+    liveId,
+    versionId,
+    verb: 'deploy',
+    to: short(head),
+  })
   if (config.deployCheck) {
     const url = `${origin}${config.deployCheck.path}`
     const expected = vars.find((v) => v.name === config.deployIdVar)!.value
@@ -1697,6 +1811,79 @@ async function deployApp(
     }
   }
   return `Commit ${short(head)} is now live in ${name}.`
+}
+
+/**
+ * The version that was live before, live again, with the same one call and no
+ * build: or a stop in one sentence. With `from`, only while that commit is live.
+ */
+async function backApp(
+  config: CloudflareConfig,
+  ctx: ApplyContext,
+  target: AppTarget,
+  { from }: AppBackOptions = {},
+): Promise<string> {
+  const { env: zbcEnv, app } = target
+  const applyIt = `zbc apply ${zbcEnv} ${app}`
+  const source = wranglerConfigOf(path.resolve(ctx.projectRoot, config.workdir))
+  refuseContainers(envBlockOf(source, config.wranglerEnv), app, applyIt)
+  if (from !== undefined && !/^[0-9a-f]{7,64}$/.test(from)) {
+    throw stop(`--from takes a commit, at least its first 7 characters: nothing was switched.`)
+  }
+  const token = ownToken()
+  const name = workerNameOf(config, source, app)
+  const api = workerApi(token, config.accountId, name)
+
+  const deployments = await api.deployments()
+  if (deployments.length === 0) {
+    throw stop(`Nothing is live in ${name}, so there is nothing to go back from.`)
+  }
+  const liveId = only(deployments[0])
+  if (!liveId) {
+    throw stop(
+      `Two versions of ${name} are live at once: finish or undo that rollout in Cloudflare, then run zbc back again.`,
+    )
+  }
+  const live = await api.version(liveId)
+  const left = commitOf(live)
+  if (from !== undefined && (left.dirty || !left.commit?.startsWith(from))) {
+    return `Nothing was switched: commit ${short(from)} is not what is live in ${name}, ${inWords(left)} is.`
+  }
+  const earlier = beforeLive(deployments, liveId)
+  if (!earlier) {
+    throw stop(
+      `Nothing was switched: no version of ${name} from before the live one is listed (Cloudflare lists ten deployments).`,
+    )
+  }
+  const before = await api.version(earlier.id)
+  const to = commitOf(before)
+
+  // Going back is for code alone. What zbc sets itself does not count.
+  const ownId =
+    config.deployIdVar &&
+    !config.workerVars.some(
+      (entry) => (typeof entry === 'string' ? entry : entry.name) === config.deployIdVar,
+    )
+  const found = differences(
+    live,
+    before,
+    config.workerSecrets.map((entry) => (typeof entry === 'string' ? entry : entry.name)),
+    ownId ? config.deployIdVar : undefined,
+  )
+  if (found.length > 0) {
+    throw stop(
+      `Nothing was switched, because ${inWords(to)}, which was live before, is tied to something else than what is live (${found.join(', ')}): revert the code and run \`zbc deploy ${zbcEnv} ${app}\`, or change that with \`${applyIt}\`.`,
+    )
+  }
+
+  await switchLive(api, target, {
+    worker: name,
+    liveId,
+    versionId: earlier.id,
+    verb: 'back',
+    to: to.commit ? short(to.commit) : earlier.id,
+  })
+  return `${name} is back on ${inWords(to)}, in place of ${inWords(left)}.`
 }
 
 /** Where `deployCheck` asks, found before anything is built: as `apply` would. */
@@ -1739,12 +1926,7 @@ async function liveApp(
 ): Promise<AppLive> {
   const token = ownToken()
   const source = wranglerConfigOf(path.resolve(ctx.projectRoot, config.workdir))
-  const worker = scriptNameOf(source, config.workerName, config.wranglerEnv)
-  if (!worker) {
-    throw stop(
-      `No wrangler config in ${config.workdir} names the Worker: name it there or set workerName on ${app}.`,
-    )
-  }
+  const worker = workerNameOf(config, source, app)
   const api = workerApi(token, config.accountId, worker)
   const deployments = await api.deployments()
   if (deployments.length === 0) {
@@ -1759,7 +1941,9 @@ async function liveApp(
     const version = await api.version(id)
     const message =
       deployment.annotations?.['workers/message'] ?? version.annotations?.['workers/message']
-    const by = (['zbc deploy', 'zbc apply'] as const).find((each) => message?.startsWith(each))
+    const by = (['zbc deploy', 'zbc apply', 'zbc back'] as const).find((each) =>
+      message?.startsWith(each),
+    )
     return {
       version: id,
       ...commitOf(version),
@@ -1773,28 +1957,19 @@ async function liveApp(
   let before: LiveVersion | null = null
   const liveId = only(deployments[0])
   if (liveId) {
-    const serves = (deployment: Deployment) =>
-      serving(deployment).some((each) => each.version_id === liveId)
-    const first = deployments.findLastIndex(serves)
-    const previous = serving(deployments[first + 1]).toSorted(
-      (a, b) => b.percentage - a.percentage,
-    )[0]
-    if (previous) before = await describe(first + 1, previous.version_id)
+    const earlier = beforeLive(deployments, liveId)
+    if (earlier) before = await describe(earlier.index, earlier.id)
   }
 
-  const what = (each: LiveVersion) =>
-    each.commit
-      ? `commit ${short(each.commit)}${each.dirty ? ' with uncommitted changes' : ''}`
-      : 'a version with no commit written down'
   const when = (each: LiveVersion) =>
     `since ${each.since}, put there by ${each.by ?? 'something other than zbc'}`
   const summary =
     live.length === 1
-      ? `${worker} serves ${what(live[0]!)} ${when(live[0]!)}; ` +
+      ? `${worker} serves ${inWords(live[0]!)} ${when(live[0]!)}; ` +
         (before
-          ? `before it, ${what(before)}, ${when(before)}.`
+          ? `before it, ${inWords(before)}, ${when(before)}.`
           : 'what was live before it is not known.')
-      : `${worker} serves ${live.length} versions at once: ${live.map((each) => `${what(each)} ${when(each)}`).join('; and ')}.`
+      : `${worker} serves ${live.length} versions at once: ${live.map((each) => `${inWords(each)} ${when(each)}`).join('; and ')}.`
   return { worker, live, before, summary }
 }
 
@@ -2352,7 +2527,7 @@ export const cloudflareModule = defineModule({
 
     return { deployUrl, workerName, ...(deployId !== undefined ? { deployId } : {}) }
   },
-  app: { deploy: deployApp, live: liveApp },
+  app: { deploy: deployApp, live: liveApp, back: backApp },
   async plan(config, ctx) {
     const token = planTokenOf(config.apiToken, ctx)
     const steps: PlanStep[] = token.standIn
