@@ -1,6 +1,7 @@
 import * as path from 'node:path'
 import * as fs from 'node:fs'
 import * as os from 'node:os'
+import { createHash } from 'node:crypto'
 import { execSync, spawn, spawnSync } from 'node:child_process'
 import { z } from 'zod'
 import { defineModule } from '../../src/define-module'
@@ -1564,6 +1565,56 @@ function differences(
   return found
 }
 
+// How the static files are served. Cloudflare's answer about a version does not
+// say it, so `apply` and `deploy` write it down in the version's message:
+// `[assets n=1a2b3c4d]`, a fingerprint for each option that is set.
+
+/** Short names, to keep the message short; an option not here keeps its own. */
+const ASSET_CODES: Record<string, string> = {
+  html_handling: 'h',
+  not_found_handling: 'n',
+  run_worker_first: 'w',
+}
+
+/** The `assets` a config is served with; `wranglerEnv` unset for a built one. */
+const assetsOf = (
+  read: Record<string, any> | undefined,
+  wranglerEnv: string | undefined,
+): Record<string, unknown> | undefined => envBlockOf(read, wranglerEnv)?.assets ?? read?.assets
+
+/** What to write down, or undefined where the config could not be read. */
+function assetsNote(
+  read: Record<string, any> | undefined,
+  wranglerEnv: string | undefined,
+): string | undefined {
+  if (!read) return undefined
+  const options = Object.entries(assetsOf(read, wranglerEnv) ?? {})
+    // The folder and its files are the app's, and the binding is compared as one.
+    .filter(([key]) => key !== 'directory' && key !== 'binding')
+    .map(([key, value]) => {
+      const print = createHash('sha256').update(stable(value)).digest('hex').slice(0, 8)
+      return `${ASSET_CODES[key] ?? key}=${print}`
+    })
+    .toSorted()
+  return `[assets${options.length ? ` ${options.join(',')}` : ''}]`
+}
+
+/** The options of a note, by name; undefined where the message holds none. */
+function notedAssets(message: string | undefined): Map<string, string> | undefined {
+  const noted = message?.match(/\[assets(?: ([^\]]*))?\]/)
+  if (!noted) return undefined
+  const names = new Map(Object.entries(ASSET_CODES).map(([name, code]) => [code, name]))
+  return new Map(
+    (noted[1]?.split(',') ?? []).map((each) => {
+      const [code = '', print = ''] = each.split('=')
+      return [names.get(code) ?? code, print]
+    }),
+  )
+}
+
+const withNote = (message: string, note: string | undefined): string =>
+  note ? `${message} ${note}` : message
+
 /**
  * Bindings wrangler could create a resource for: `versions upload` makes the
  * bucket, queue, database or namespace a config declares and the account lacks.
@@ -1699,6 +1750,7 @@ async function deployApp(
   let versionId: string
   let declared: Record<string, any> | undefined
   let prepared: PreparedConfig | undefined
+  let note: string | undefined
   const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'zbc-deploy-'))
   const cleanup = () => {
     fs.rmSync(scratch, { recursive: true, force: true })
@@ -1728,10 +1780,11 @@ async function deployApp(
         `Nothing was uploaded, because ${undeployed.join(', ')}: run \`${applyIt}\` to change that.`,
       )
     }
+    note = assetsNote(declared, prepared.built ? undefined : config.wranglerEnv)
     const output = path.join(scratch, 'wrangler-output.ndjson')
     const args = ['versions', 'upload', ...targetArgs(config, prepared)]
     for (const each of vars) args.push('--var', `${each.name}:${each.value}`)
-    args.push('--tag', head, '--message', `zbc deploy ${short(head)}`)
+    args.push('--tag', head, '--message', withNote(`zbc deploy ${short(head)}`, note))
     console.error(`  Uploading a version of ${name} that serves nobody yet`)
     const said = await wranglerInterruptible(
       workdir,
@@ -1775,6 +1828,20 @@ async function deployApp(
   const crons: string[] | undefined = block?.triggers?.crons ?? declared?.triggers?.crons
   if (crons && stable(crons.toSorted()) !== stable((await api.crons()).toSorted())) {
     found.push('the crons are different')
+  }
+  const was = notedAssets(live.annotations?.['workers/message'])
+  const now = notedAssets(note)
+  if (was && now) {
+    for (const option of new Set([...was.keys(), ...now.keys()])) {
+      if (was.get(option) !== now.get(option))
+        found.push(`the assets option ${option} is different`)
+    }
+  } else if (!now || assetsOf(declared, prepared?.built ? undefined : config.wranglerEnv)) {
+    console.error(
+      `  zbc cannot tell whether the assets options are different from the live ones: ${
+        now ? 'none are written down with the live version' : 'the wrangler config cannot be read'
+      }.`,
+    )
   }
   if (found.length > 0) {
     throw stop(
@@ -2364,7 +2431,16 @@ export const cloudflareModule = defineModule({
       secretsWithDeploy = resolvedSecrets.length > 0 && helpText().includes('--secrets-file')
       if (commit && /--tag\b/.test(helpText()) && /--message\b/.test(helpText())) {
         const tag = commit.dirty ? `${commit.head}-dirty` : commit.head
-        deployArgs.push('--tag', tag, '--message', 'zbc apply')
+        // How the files are served is written down too, for `zbc deploy`.
+        let note: string | undefined
+        try {
+          note = prepared.built
+            ? assetsNote(readWranglerJson(prepared.built), undefined)
+            : assetsNote(wranglerConfigOf(workdir), config.wranglerEnv)
+        } catch {
+          // A config that cannot be read here is wrangler's to refuse.
+        }
+        deployArgs.push('--tag', tag, '--message', withNote('zbc apply', note))
       }
     } catch (e) {
       if (generatedConfig) fs.rmSync(generatedConfig, { force: true })

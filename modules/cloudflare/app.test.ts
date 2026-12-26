@@ -346,6 +346,83 @@ describe('zbc deploy', () => {
     expect(cloud.posted).toEqual([])
   })
 
+  /** Commits `assets` in the wrangler config, with a file to serve. */
+  const serves = (root: string, assets: Record<string, unknown>): string => {
+    const file = path.join(root, 'wrangler.jsonc')
+    const config = JSON.parse(fs.readFileSync(file, 'utf8'))
+    config.assets = { directory: './out', ...assets }
+    fs.writeFileSync(file, JSON.stringify(config))
+    fs.mkdirSync(path.join(root, 'out'), { recursive: true })
+    fs.writeFileSync(path.join(root, 'out', 'index.html'), JSON.stringify(assets))
+    const git = 'git -c user.name=t -c user.email=t@example.com'
+    execSync(`git add -A && ${git} commit -qm assets --allow-empty`, { cwd: root })
+    return execSync('git rev-parse HEAD', { cwd: root }).toString().trim()
+  }
+  /** `zbc apply`, and what it wrote down with the version, made the live one's. */
+  const applied = async (p: ReturnType<typeof project>) => {
+    const config = cloudflareModule.configSchema.parse({ workdir: '.', accountId: 'acct-1' })
+    process.env.CLOUDFLARE_API_TOKEN = 'the-token'
+    await cloudflareModule.apply(config, {
+      secrets: { CLOUDFLARE_API_TOKEN: 't' },
+      imports: {},
+      projectRoot: p.root,
+    })
+    const message = p.calls().at(-1)!.split('--message ')[1]!
+    cloud.versions['v-old']!.annotations['workers/message'] = message
+  }
+
+  test('a way of serving files that was not applied stops it, named', async () => {
+    const p = project()
+    serves(p.root, { not_found_handling: '404-page', html_handling: 'none' })
+    await applied(p)
+    next(serves(p.root, { not_found_handling: 'single-page-application', html_handling: 'none' }))
+
+    const message = await failure(p.deploy())
+
+    expect(message).toContain('the assets option not_found_handling is different')
+    expect(message).toContain('zbc apply production web')
+    expect(message).not.toMatch(/html_handling|single-page|404-page/)
+    expect(cloud.posted).toEqual([])
+  })
+
+  test('an option that is new, and one that is gone, stop it too', async () => {
+    const p = project()
+    serves(p.root, { html_handling: 'none' })
+    await applied(p)
+    next(serves(p.root, { run_worker_first: ['/api/*'] }))
+
+    const message = await failure(p.deploy())
+
+    expect(message).toContain('the assets option html_handling is different')
+    expect(message).toContain('the assets option run_worker_first is different')
+    expect(cloud.posted).toEqual([])
+  })
+
+  test('other files alone go live, and the next deploy still has something to compare', async () => {
+    const p = project()
+    serves(p.root, { not_found_handling: '404-page' })
+    await applied(p)
+    const head = serves(p.root, { not_found_handling: '404-page' })
+    fs.writeFileSync(path.join(p.root, 'out', 'more.html'), 'more')
+    next(head)
+
+    expect(await p.deploy()).toContain('is now live')
+
+    const uploaded = p.calls().at(-1)!.split('--message ')[1]!
+    const before = cloud.versions['v-old']!.annotations['workers/message']!
+    expect(uploaded.split('[')[1]).toBe(before.split('[')[1])
+    expect(printed.mock.calls.flat().join('\n')).not.toContain('cannot tell')
+  })
+
+  test('where nothing is written down it says it cannot tell, and goes on', async () => {
+    const p = project()
+    next(serves(p.root, { not_found_handling: '404-page' }))
+
+    expect(await p.deploy()).toContain('is now live')
+
+    expect(printed.mock.calls.flat().join('\n')).toContain('cannot tell whether the assets options')
+  })
+
   test('a secret the instance newly names, and a changed cron, stop it too', async () => {
     const secret = project({ workerSecrets: ['API_KEY', 'NEW_ONE'] })
     next(secret.head)
